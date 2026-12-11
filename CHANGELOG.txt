@@ -1,4 +1,2 @@
-First release.
-Ticks FOMOD patch options automatically when every mod a patch needs is active in your load order.
-Unticks a patch that is ticked by default when a mod it needs is missing (prevents missing-master crashes).
-In a pick-one group, selects the one choice whose mods you have.
+Now also works with FOMOD Plus (the replacement FOMOD installer), not only with MO2's own FOMOD installer.
+Before, with FOMOD Plus installed the plugin silently did nothing.

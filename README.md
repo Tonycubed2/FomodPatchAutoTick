@@ -14,16 +14,17 @@ For each option on a FOMOD page, the plugin reads the plugin files (.esp / .esm 
 - Hover over a box it changed to see why (for example "Auto-ticked: you have Unofficial Skyrim Special Edition Patch.esp").
 - If you change a box yourself, the plugin leaves it alone, even when you go back and forth between pages.
 
-Every change is also written to the MO2 log.
+Everything it does is written to `FomodPatchAutoTick.log` in MO2's plugins folder.
 
 ## What it does not do
 
 - Options that install no plugin file (only meshes, textures, scripts or ini files) are left alone. They have no masters to check.
-- It works with MO2's own FOMOD installer. It does not change how anything gets installed; it only sets the boxes. You can still change any box before you press Install.
+- It works with MO2's own FOMOD installer and with FOMOD Plus. It does not change how anything gets installed; it only sets the boxes. You can still change any box before you press Install.
 
 ## Requirements
 
 - Mod Organizer 2.5.x (Python plugin support, which comes with MO2)
+- Works with MO2's own FOMOD installer or with FOMOD Plus
 
 ## Installation
 

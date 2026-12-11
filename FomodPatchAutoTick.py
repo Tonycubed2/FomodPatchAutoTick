@@ -10,10 +10,12 @@
 # Options that install no plugin file (only meshes, scripts, ini, ...) are
 # left alone: there is no master list to check them against.
 #
-# It works with MO2's own FOMOD installer (installer_fomod.dll). It does not
-# install anything itself: it only watches the installer window.
+# It works with MO2's own FOMOD installer (installer_fomod.dll) and with
+# FOMOD Plus (which replaces it). It does not install anything itself: it
+# only watches the installer window.
 
 import logging
+import re
 import struct
 import xml.etree.ElementTree as ET
 
@@ -154,7 +156,7 @@ class FomodPatchAutoTick(mobase.IPluginInstallerSimple):
                 "patch are active in your load order.")
 
     def version(self):
-        return mobase.VersionInfo(1, 0, 0, mobase.ReleaseType.FINAL)
+        return mobase.VersionInfo(2, 0, 0, mobase.ReleaseType.FINAL)
 
     def settings(self):
         return []
@@ -181,7 +183,7 @@ class FomodPatchAutoTick(mobase.IPluginInstallerSimple):
 
     # ---- IPluginInstaller --------------------------------------------------
     def priority(self):
-        # Must be asked before the FOMOD installer (90 or 110). We never
+        # Must be asked before the FOMOD installer (90 or 110; FOMOD Plus 999). We never
         # accept the archive, so the FOMOD installer still does the install.
         return 5000
 
@@ -212,11 +214,22 @@ class FomodPatchAutoTick(mobase.IPluginInstallerSimple):
         return mobase.InstallResult.NOT_ATTEMPTED
 
     # ---- state -------------------------------------------------------------
+    # MO2's installer names every option button "choice"; FOMOD Plus names
+    # them "[step:group] Group-Option".
+    _PLUS_CHOICE = re.compile(r"^\[\d+:\d+\] ")
+
+    def _is_choice(self, button):
+        name = button.objectName()
+        if self._plus:
+            return bool(self._PLUS_CHOICE.match(name))
+        return name == "choice"
+
     def _reset(self):
         self._tree = None
         self._fomod_dir = None
         self._dialog = None
         self._stack = None
+        self._plus = False
         self._decisions = {}
         self._applied = set()
 
@@ -243,15 +256,27 @@ class FomodPatchAutoTick(mobase.IPluginInstallerSimple):
                     self._stop()
                 return
             for w in QApplication.topLevelWidgets():
-                if w.objectName() == "FomodInstallerDialog" and w.isVisible():
-                    self._attach(w)
+                if not w.isVisible():
+                    continue
+                # MO2's own FOMOD installer
+                if w.objectName() == "FomodInstallerDialog":
+                    self._attach(w, plus=False)
+                    return
+                # FOMOD Plus (Nexus mod by clearing), which replaces MO2's installer
+                if w.metaObject().className() == "FomodInstallerWindow":
+                    self._attach(w, plus=True)
                     return
         except Exception:
             log.exception("poll failed")
             self._stop()
 
-    def _attach(self, dialog):
-        stack = dialog.findChild(QStackedWidget, "stepsStack")
+    def _attach(self, dialog, plus):
+        self._plus = plus
+        if plus:
+            # FOMOD Plus: its one QStackedWidget holds one page per install step
+            stack = dialog.findChild(QStackedWidget)
+        else:
+            stack = dialog.findChild(QStackedWidget, "stepsStack")
         if stack is None:
             log.warning("FOMOD window found but no option pages, skipping")
             self._stop()
@@ -456,7 +481,7 @@ class FomodPatchAutoTick(mobase.IPluginInstallerSimple):
             for group in page.findChildren(QGroupBox):
                 gname = _norm(group.title())
                 buttons = [b for b in group.findChildren(QAbstractButton)
-                           if b.objectName() == "choice"]
+                           if self._is_choice(b)]
                 radios = []
                 for b in buttons:
                     key = (step, gname, _norm(b.text()))

@@ -1,0 +1,157 @@
+name: Upload to Nexus Mods
+
+# Runs by itself when release/FomodPatchAutoTick.zip changes on main: version from VERSION, changelog from
+# CHANGELOG.txt (one line per change). Manual run (Actions tab -> Run workflow) still works as a fallback.
+# Nothing is built here: it uploads release/FomodPatchAutoTick.zip (plugins\FomodPatchAutoTick.py),
+# the plugin Tony tested in his own MO2. Posts the changelog, then uploads the zip as a new version of the
+# main file. Manual download only (an MO2 plugin can't be installed through a mod manager).
+#
+# Needs, in the "nexus" environment (Settings -> Environments -> nexus):
+#   secret   NEXUSMODS_API_KEY  - personal API key from nexusmods.com/settings/api-keys
+# File ID 8572896 and Unique Mod ID 7318624475130 are the defaults below (Files tab -> Advanced -> API).
+
+on:
+  push:
+    branches: [main]
+    paths: [release/FomodPatchAutoTick.zip]
+  workflow_dispatch:
+    inputs:
+      version:
+        description: "Version shown on Nexus (empty: the VERSION file)"
+        required: false
+        default: ""
+      zip:
+        description: "Path of the zip in this repository"
+        required: false
+        default: "release/FomodPatchAutoTick.zip"
+      changelog:
+        description: "Changelog text (optional, plain text; use ' | ' to separate lines)"
+        required: false
+        default: ""
+      description:
+        description: "File description on the Files tab (optional; default: the changelog, cut to 250 characters)"
+        required: false
+        default: ""
+      file_id:
+        description: "Nexus File ID of the main file (Files tab -> Advanced -> API -> File ID)"
+        required: false
+        default: "8572896"
+      mod_id:
+        description: "Nexus Unique Mod ID (same dialog), so the changelog is attached"
+        required: false
+        default: "7318624475130"
+      display_name:
+        description: "File name shown on Nexus"
+        required: false
+        default: "FOMOD Patch Auto-Tick"
+      mod_manager:
+        description: "Allow mod manager downloads (false = manual download only)"
+        required: false
+        default: "false"
+
+permissions:
+  contents: read
+
+jobs:
+  upload:
+    runs-on: ubuntu-24.04
+    environment: nexus
+    steps:
+      - name: Check out main
+        uses: actions/checkout@v4
+        with:
+          ref: main
+
+      - name: Release settings
+        id: cfg
+        env:
+          IN_VERSION: ${{ inputs.version }}
+          IN_LOG: ${{ inputs.changelog }}
+          IN_ZIP: ${{ inputs.zip }}
+        run: |
+          v="$IN_VERSION"; [ -n "$v" ] || v="$(tr -d '\r\n ' < VERSION)"
+          [ -n "$v" ] || { echo "::error::no version (VERSION file empty)"; exit 1; }
+          log="$IN_LOG"; [ -n "$log" ] || { [ -f CHANGELOG.txt ] && log="$(tr -d '\r' < CHANGELOG.txt | sed '/^$/d' | paste -sd'|' - | sed 's/|/ | /g')"; }
+          zip="$IN_ZIP"; [ -n "$zip" ] || zip="release/FomodPatchAutoTick.zip"
+          echo "version=$v" >> "$GITHUB_OUTPUT"
+          echo "zip=$zip" >> "$GITHUB_OUTPUT"
+          { echo "changelog<<CL_EOF"; printf '%s\n' "$log"; echo "CL_EOF"; } >> "$GITHUB_OUTPUT"
+          echo "Version $v, zip $zip"
+
+      - name: Check settings
+        env:
+          HAS_KEY: ${{ secrets.NEXUSMODS_API_KEY != '' }}
+          FILE_ID: ${{ inputs.file_id || '8572896' }}
+          MOD_ID: ${{ inputs.mod_id || '7318624475130' }}
+        run: |
+          if [ "$HAS_KEY" != "true" ]; then echo "::error::Secret NEXUSMODS_API_KEY is missing in the nexus environment"; exit 1; fi
+          if [ -z "$FILE_ID" ]; then echo "::error::No File ID"; exit 1; fi
+          if [ -z "$MOD_ID" ]; then echo "::error::No Unique Mod ID"; exit 1; fi
+
+      - name: Check the zip
+        env:
+          ZIP: ${{ steps.cfg.outputs.zip }}
+        run: |
+          if [ ! -f "$ZIP" ]; then echo "::error::$ZIP is not in the repository"; exit 1; fi
+          unzip -l "$ZIP"
+          for f in plugins/FomodPatchAutoTick.py; do
+            unzip -l "$ZIP" | grep -q " $f\$" || { echo "::error::$f is missing from $ZIP - not uploading"; exit 1; }
+          done
+          cp "$ZIP" FomodPatchAutoTick.zip
+
+      - name: Format changelog
+        id: log
+        if: ${{ steps.cfg.outputs.changelog != '' }}
+        env:
+          TEXT: ${{ steps.cfg.outputs.changelog }}
+        run: |
+          {
+            echo "text<<CHANGELOG_EOF"
+            printf '%s\n' "$TEXT" | sed 's/ | /\n/g'
+            echo "CHANGELOG_EOF"
+          } >> "$GITHUB_OUTPUT"
+
+      # The file's own description on the Files tab (Nexus keeps it short): what changed in this version.
+      - name: File description
+        id: desc
+        env:
+          TEXT: ${{ inputs.description || steps.cfg.outputs.changelog }}
+          VERSION: ${{ steps.cfg.outputs.version }}
+        run: |
+          d="$(printf '%s' "$TEXT" | sed 's/ | /; /g')"
+          case "$d" in [Vv]ersion*) ;; *) d="Version $VERSION: $d" ;; esac  # no "Version x: Version x:"
+          if [ ${#d} -gt 250 ]; then d="${d:0:246}..."; fi
+          echo "text=$d" >> "$GITHUB_OUTPUT"
+
+      # The changelog is posted BEFORE the file: an entry added through the API only shows on the
+      # Changelogs tab once Nexus rebuilds the page, and the upload is what makes it rebuild.
+      - name: Post changelog
+        if: ${{ steps.cfg.outputs.changelog != '' }}
+        env:
+          KEY: ${{ secrets.NEXUSMODS_API_KEY }}
+          MOD_ID: ${{ inputs.mod_id || '7318624475130' }}
+          VERSION: ${{ steps.cfg.outputs.version }}
+          TEXT: ${{ steps.log.outputs.text }}
+        run: |
+          body=$(jq -n --arg v "$VERSION" --arg c "$TEXT" '{version: $v, changelog: $c}')
+          code=$(curl -sS -o resp.json -w '%{http_code}' -X POST \
+            -H "apikey: $KEY" -H "Content-Type: application/json" -H "User-Agent: FomodPatchAutoTick-release" \
+            --data "$body" "https://api.nexusmods.com/v3/mods/$MOD_ID/changelogs")
+          echo "HTTP $code"
+          cat resp.json; echo
+          if [ "$code" != "201" ]; then echo "::error::Nexus refused the changelog (HTTP $code): $(head -c 300 resp.json)"; exit 1; fi
+
+      - name: Upload to Nexus Mods
+        uses: Nexus-Mods/upload-action@main
+        with:
+          api_key: ${{ secrets.NEXUSMODS_API_KEY }}
+          file_id: ${{ inputs.file_id || '8572896' }}
+          filename: FomodPatchAutoTick.zip
+          display_name: ${{ inputs.display_name || 'FOMOD Patch Auto-Tick' }}
+          description: ${{ steps.desc.outputs.text }}
+          version: ${{ steps.cfg.outputs.version }}
+          mod_id: ${{ inputs.mod_id || '7318624475130' }}
+          category: main
+          allow_mod_manager_download: ${{ inputs.mod_manager || 'false' }}
+          primary_mod_manager_download: false
+          update_mod_version: true

@@ -1,0 +1,38 @@
+# FOMOD Patch Auto-Tick
+
+A Mod Organizer 2 plugin that ticks FOMOD patch options for you.
+
+When a FOMOD installer shows a page of patch options, it is easy to miss one. You have to know which of your hundreds of mods each patch is for. This plugin checks that for you.
+
+## What it does
+
+For each option on a FOMOD page, the plugin reads the plugin files (.esp / .esm / .esl) that option would install and looks at their masters.
+
+- If every master that comes from another mod is **active** in your load order, the box gets ticked.
+- In a "pick one" group, the one choice whose mods you have gets selected.
+- If a patch is ticked by default but the mod it patches is **not** active, it gets unticked. Installing it would cause a missing-master crash.
+- Hover over a box it changed to see why (for example "Auto-ticked: you have Unofficial Skyrim Special Edition Patch.esp").
+- If you change a box yourself, the plugin leaves it alone, even when you go back and forth between pages.
+
+Every change is also written to the MO2 log.
+
+## What it does not do
+
+- Options that install no plugin file (only meshes, textures, scripts or ini files) are left alone. They have no masters to check.
+- It works with MO2's own FOMOD installer. It does not change how anything gets installed; it only sets the boxes. You can still change any box before you press Install.
+
+## Requirements
+
+- Mod Organizer 2.5.x (Python plugin support, which comes with MO2)
+
+## Installation
+
+1. Close Mod Organizer 2.
+2. Copy `FomodPatchAutoTick.py` into the `plugins` folder inside your MO2 folder.
+3. Start Mod Organizer 2.
+
+To turn it off: Settings, Plugins tab, FOMOD Patch Auto-Tick, untick "enabled".
+
+## Author
+
+tonycubed2

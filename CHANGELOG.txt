@@ -1,2 +1,3 @@
-Now also works with FOMOD Plus (the replacement FOMOD installer), not only with MO2's own FOMOD installer.
-Before, with FOMOD Plus installed the plugin silently did nothing.
+Fixed wrong ticks in patch collections (reported with Grand Solitude Patch Collection): every patch there masters the main Grand Solitude plugin, and version 2 took that shared master as proof you have the patched mod, so it ticked patches for mods you don't have. A master that most options share no longer counts.
+Options the FOMOD already checks against your load order (its own "Recommended when this plugin is active" rules) are now left entirely to the FOMOD, so the plugin no longer changes what the FOMOD ticks by itself.
+Only the files an option itself installs are checked now, not files other pages can add.

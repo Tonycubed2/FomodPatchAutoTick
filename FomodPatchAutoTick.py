@@ -3,9 +3,11 @@
 # When a FOMOD installer page shows patch options, this plugin reads the
 # plugin files (.esp/.esm/.esl) each option would install, looks at their
 # masters, and ticks the option when every master it needs from OTHER mods
-# is active in your load order. A ticked-by-default patch whose outside
-# master is missing gets unticked (installing it would cause a
-# missing-master crash).
+# is active in your load order. Options the FOMOD author already checks
+# against your load order are left to the FOMOD. A master that most options
+# share (the mod a patch collection belongs to) does not count as evidence.
+# A ticked-by-default patch whose own outside master is missing gets
+# unticked (installing it would cause a missing-master crash).
 #
 # Options that install no plugin file (only meshes, scripts, ini, ...) are
 # left alone: there is no master list to check them against.
@@ -156,7 +158,7 @@ class FomodPatchAutoTick(mobase.IPluginInstallerSimple):
                 "patch are active in your load order.")
 
     def version(self):
-        return mobase.VersionInfo(2, 0, 0, mobase.ReleaseType.FINAL)
+        return mobase.VersionInfo(3, 0, 0, mobase.ReleaseType.FINAL)
 
     def settings(self):
         return []
@@ -315,7 +317,13 @@ class FomodPatchAutoTick(mobase.IPluginInstallerSimple):
                 for plug in (_children(plugins, "plugin") if plugins is not None else []):
                     pname = _norm(_attr(plug, "name"))
                     key = (sname, gname, pname)
-                    opt = options.setdefault(key, {"files": [], "flags": {}})
+                    opt = options.setdefault(key, {"files": [], "flags": {}, "conditional": False})
+                    # The FOMOD author already decides this option from the
+                    # load order (typeDescriptor > dependencyType with patterns):
+                    # leave it to the author's own check.
+                    td = _child(plug, "typedescriptor")
+                    if td is not None and _child(td, "dependencytype") is not None:
+                        opt["conditional"] = True
                     files = _child(plug, "files")
                     if files is not None:
                         opt["files"].extend(self._sources(files))
@@ -336,11 +344,10 @@ class FomodPatchAutoTick(mobase.IPluginInstallerSimple):
         plugin_list = self._organizer.pluginList()
         opt_plugins = {}
         for key, opt in options.items():
+            # Only the option's own files count. Files that conditional installs
+            # add from flags depend on choices made on other pages too, so they
+            # are no evidence about this one option.
             srcs = list(opt["files"])
-            if opt["flags"]:
-                for deps, psrcs in patterns:
-                    if self._pattern_hits(deps, opt["flags"], plugin_list):
-                        srcs.extend(psrcs)
             entries = []
             for src in srcs:
                 entries.extend(self._plugin_entries(data_root, src))
@@ -376,22 +383,48 @@ class FomodPatchAutoTick(mobase.IPluginInstallerSimple):
             except Exception:
                 pass
 
-        for key, entries in opt_plugins.items():
-            outside = set()
+        def outside_masters(entries):
+            out = {}
             for e in entries:
                 for m in (masters_of.get(e.path().lower()) or []):
                     ml = m.lower()
-                    if ml in own or ml in base:
-                        continue
-                    outside.add(m)
+                    if ml not in own and ml not in base:
+                        out[ml] = m
+            return out
+
+        # A patch collection's patches all master the mod they belong to (for
+        # example every Grand Solitude patch masters Grand Solitude's own
+        # plugin). That shared master says nothing about which mod a single
+        # patch is for, so it is not used as evidence: a master counts only if
+        # fewer than half of the options with plugin files need it.
+        per_option = {k: outside_masters(v) for k, v in opt_plugins.items()}
+        with_plugins = [k for k, v in per_option.items() if v]
+        uses = {}
+        for k in with_plugins:
+            for ml in per_option[k]:
+                uses[ml] = uses.get(ml, 0) + 1
+        shared = {ml for ml, n in uses.items()
+                  if n >= 2 and n * 2 >= len(with_plugins)}
+        if shared:
+            log.info("FOMOD: masters shared by most options (not used as evidence): %s",
+                     ", ".join(sorted(shared)))
+
+        skipped = 0
+        for key, entries in opt_plugins.items():
+            if options[key]["conditional"]:
+                skipped += 1
+                continue
+            outside = {ml: m for ml, m in per_option[key].items() if ml not in shared}
+            outside = set(outside.values())
             if not outside:
                 continue
             missing = [m for m in sorted(outside)
                        if plugin_list.state(m) != mobase.PluginState.ACTIVE]
             self._decisions[key] = (not missing, sorted(outside), missing)
 
-        log.info("FOMOD opened: checked %d options, %d patch options found",
-                 len(options), len(self._decisions))
+        log.info("FOMOD opened: checked %d options, %d patch options found, "
+                 "%d left to the FOMOD's own checks",
+                 len(options), len(self._decisions), skipped)
         for key, (ok, outside, missing) in sorted(self._decisions.items()):
             if ok:
                 log.info("  [have]    %s / %s / %s  (needs %s)",

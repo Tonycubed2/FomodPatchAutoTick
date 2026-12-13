@@ -18,6 +18,9 @@ Everything it does is written to `FomodPatchAutoTick.log` in MO2's plugins folde
 
 ## What it does not do
 
+- Options the FOMOD already checks against your load order are left to the FOMOD's own rules.
+- A master that most options share (in a patch collection, the mod the collection belongs to) is not counted as proof that you have the patched mod.
+
 - Options that install no plugin file (only meshes, textures, scripts or ini files) are left alone. They have no masters to check.
 - It works with MO2's own FOMOD installer and with FOMOD Plus. It does not change how anything gets installed; it only sets the boxes. You can still change any box before you press Install.
 

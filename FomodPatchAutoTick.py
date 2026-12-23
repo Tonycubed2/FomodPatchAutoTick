@@ -594,7 +594,7 @@ class FomodPatchAutoTick(mobase.IPluginInstallerSimple, mobase.IPluginDiagnose):
                 "installed that you can use now.")
 
     def version(self):
-        return mobase.VersionInfo(6, 0, 0, mobase.ReleaseType.FINAL)
+        return mobase.VersionInfo(7, 0, 0, mobase.ReleaseType.FINAL)
 
     # On/off switches, shown in MO2: Settings > Plugins > FOMOD Patch Auto-Tick
     SETTINGS = (
@@ -639,7 +639,7 @@ class FomodPatchAutoTick(mobase.IPluginInstallerSimple, mobase.IPluginDiagnose):
                                               "%H:%M:%S"))
             log.addHandler(fh)
             log.setLevel(logging.INFO)
-            log.info("FOMOD Patch Auto-Tick %s loaded", "6")
+            log.info("FOMOD Patch Auto-Tick %s loaded", "7")
         except Exception:
             pass
 
@@ -826,14 +826,33 @@ class FomodPatchAutoTick(mobase.IPluginInstallerSimple, mobase.IPluginDiagnose):
         # already right at install time and not chosen were skipped on purpose
         self._record = make_record(info, plugin_list, mark_fitting=True)
 
-        # reinstall: tick again the options whose plugin files that mod has now
+        # Options the FOMOD author decides from the load order: when the
+        # author's own rule says "recommended" now (the mod it is for is
+        # active) and all its masters are active, treat it like a patch we
+        # found ourselves, so a reinstall from the Fix button selects it even
+        # where another choice was picked last time.
+        for item in self._record["options"]:
+            key = tuple(item["k"])
+            if item["c"] and key not in self._decisions and _option_applies(item, plugin_list):
+                need = [m for m in item["m"] if m.lower() not in shared] or list(item["m"])
+                self._decisions[key] = (True, need or ["the mod it is for"], [])
+
+        # reinstall: tick again the options whose own plugin files that mod has
+        # now. A plugin that several options install (the mod's main plugin)
+        # says nothing about which of them was chosen, so only plugins that
+        # belong to one option count.
         if self._reinstall_dir and os.path.isdir(self._reinstall_dir):
             try:
                 have = {n.lower() for n in os.listdir(self._reinstall_dir)}
             except OSError:
                 have = set()
+            uses = {}
             for item in self._record["options"]:
-                if all(e.lower() in have for e in item["e"]):
+                for e in item["e"]:
+                    uses[e.lower()] = uses.get(e.lower(), 0) + 1
+            for item in self._record["options"]:
+                own_files = [e.lower() for e in item["e"] if uses[e.lower()] == 1]
+                if own_files and all(e in have for e in own_files):
                     self._previous.add(tuple(item["k"]))
             log.info("reinstall: %d options were installed last time", len(self._previous))
 
@@ -851,48 +870,52 @@ class FomodPatchAutoTick(mobase.IPluginInstallerSimple, mobase.IPluginDiagnose):
             retick = self._on("retick_on_reinstall")
             for group in page.findChildren(QGroupBox):
                 gname = _norm(group.title())
-                buttons = [b for b in group.findChildren(QAbstractButton)
-                           if self._is_choice(b)]
-                radios = []
-                for b in buttons:
+                buttons = []
+                for b in group.findChildren(QAbstractButton):
+                    if not self._is_choice(b) or not b.isEnabled():
+                        continue
                     key = (step, gname, _norm(b.text()))
-                    if key in self._applied or not b.isEnabled():
+                    if key in self._applied:
                         continue
-                    # reinstall: what the mod had installed last time comes first
-                    if retick and key in self._previous:
-                        self._applied.add(key)
-                        if not b.isChecked():
-                            b.click()
-                            b.setToolTip("Ticked again: installed last time")
-                            log.info("ticked again '%s' (installed last time)", key[2])
-                        continue
-                    dec = self._decisions.get(key)
-                    if dec is None:
-                        continue
-                    ok, outside, missing = dec
-                    if isinstance(b, QRadioButton):
-                        if ok and tick:
-                            radios.append((key, b, outside))
-                        continue
-                    if isinstance(b, QCheckBox):
-                        self._applied.add(key)
-                        if ok and tick and not b.isChecked():
-                            b.click()
-                            b.setToolTip("Auto-ticked: you have " + ", ".join(outside))
-                            log.info("auto-ticked '%s' (have %s)", key[2], ", ".join(outside))
-                        elif not ok and untick and b.isChecked():
-                            b.click()
-                            b.setToolTip("Auto-unticked: missing " + ", ".join(missing))
-                            log.info("auto-unticked '%s' (missing %s)", key[2], ", ".join(missing))
-                # radio group: pick the one choice whose mods you have
-                if len(radios) == 1:
-                    key, b, outside = radios[0]
+                    self._applied.add(key)
+                    buttons.append((key, b, self._decisions.get(key), key in self._previous))
+
+                # pick-one group: a patch that fits now wins over what was
+                # chosen last time (that is what the Fix reinstall is for)
+                radios = [x for x in buttons if isinstance(x[1], QRadioButton)]
+                fitting = [x for x in radios if x[2] is not None and x[2][0]]
+                if tick and len(fitting) == 1:
+                    key, b, dec, _prev = fitting[0]
                     if not b.isChecked():
                         b.click()
-                        b.setToolTip("Auto-selected: you have " + ", ".join(outside))
-                        log.info("auto-selected '%s' (have %s)", key[2], ", ".join(outside))
-                for key, _b, _o in radios:
-                    self._applied.add(key)
+                        b.setToolTip("Auto-selected: you have " + ", ".join(dec[1]))
+                        log.info("auto-selected '%s' (have %s)", key[2], ", ".join(dec[1]))
+                elif retick:
+                    prev = [x for x in radios if x[3]]
+                    if len(prev) == 1 and not prev[0][1].isChecked():
+                        prev[0][1].click()
+                        prev[0][1].setToolTip("Selected again: installed last time")
+                        log.info("selected again '%s' (installed last time)", prev[0][0][2])
+
+                for key, b, dec, prev in buttons:
+                    if not isinstance(b, QCheckBox):
+                        continue
+                    if dec is not None and dec[0]:
+                        if tick and not b.isChecked():
+                            b.click()
+                            b.setToolTip("Auto-ticked: you have " + ", ".join(dec[1]))
+                            log.info("auto-ticked '%s' (have %s)", key[2], ", ".join(dec[1]))
+                    elif dec is not None:
+                        # a mod it needs is missing: never tick it, even if it
+                        # was installed last time (missing-master crash)
+                        if untick and b.isChecked():
+                            b.click()
+                            b.setToolTip("Auto-unticked: missing " + ", ".join(dec[2]))
+                            log.info("auto-unticked '%s' (missing %s)", key[2], ", ".join(dec[2]))
+                    elif prev and retick and not b.isChecked():
+                        b.click()
+                        b.setToolTip("Ticked again: installed last time")
+                        log.info("ticked again '%s' (installed last time)", key[2])
         except Exception:
             log.exception("apply failed")
 
@@ -1174,7 +1197,7 @@ class FomodPatchScanTool(mobase.IPluginTool):
                 "also covers them.")
 
     def version(self):
-        return mobase.VersionInfo(6, 0, 0, mobase.ReleaseType.FINAL)
+        return mobase.VersionInfo(7, 0, 0, mobase.ReleaseType.FINAL)
 
     def settings(self):
         return []

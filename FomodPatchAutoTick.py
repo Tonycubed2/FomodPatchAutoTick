@@ -14,8 +14,11 @@
 #    installed while the plugin runs (stored in that mod's meta.ini). Every
 #    time a mod or plugin is installed, removed, enabled or disabled, it checks
 #    them all again and lists patches that now apply, and that you did not
-#    install, in MO2's Problems list (the warning icon in the toolbar). The fix
+#    install, in MO2's Notifications (the warning icon in the toolbar). The fix
 #    button reinstalls that mod from your downloads, or ignores that patch.
+#
+# Each part can be switched on or off in MO2: Settings > Plugins >
+# FOMOD Patch Auto-Tick (from version 5).
 #
 # Options that install no plugin file (only meshes, scripts, ini, ...) are
 # left alone: there is no master list to check them against.
@@ -243,7 +246,13 @@ class FomodPatchAutoTick(mobase.IPluginInstallerSimple, mobase.IPluginDiagnose):
         pl = organizer.pluginList()
         pl.onRefreshed(self._schedule_recheck)
         pl.onPluginStateChanged(lambda _s: self._schedule_recheck())
+        organizer.onPluginSettingChanged(self._setting_changed)
         return True
+
+    def _setting_changed(self, plugin, key, _old, _new):
+        if plugin == self.name():
+            log.info("setting '%s' changed", key)
+            self._schedule_recheck()
 
     def name(self):
         return "FOMOD Patch Auto-Tick"
@@ -260,10 +269,33 @@ class FomodPatchAutoTick(mobase.IPluginInstallerSimple, mobase.IPluginDiagnose):
                 "installed that you can use now.")
 
     def version(self):
-        return mobase.VersionInfo(4, 0, 0, mobase.ReleaseType.FINAL)
+        return mobase.VersionInfo(5, 0, 0, mobase.ReleaseType.FINAL)
+
+    # On/off switches, shown in MO2: Settings > Plugins > FOMOD Patch Auto-Tick
+    SETTINGS = (
+        ("auto_tick", "Tick (and in pick-one groups select) patches for mods you have, "
+                      "while a FOMOD installer is open", True),
+        ("auto_untick", "Untick patches that are ticked by default but need a mod you "
+                        "do not have (prevents missing-master crashes)", True),
+        ("retick_on_reinstall", "When a mod is reinstalled, tick again the options it "
+                                "installed last time", True),
+        ("patch_watcher", "Patch Watcher: list patches in mods you already installed that "
+                          "fit your load order now, in MO2's Notifications", True),
+    )
 
     def settings(self):
-        return []
+        return [mobase.PluginSetting(k, d, v) for k, d, v in self.SETTINGS]
+
+    def _on(self, key):
+        try:
+            v = self._organizer.pluginSetting(self.name(), key)
+        except Exception:
+            v = None
+        if v is None:
+            return dict((k, d) for k, _t, d in self.SETTINGS)[key]
+        if isinstance(v, str):
+            return v.strip().lower() not in ("false", "0", "no", "")
+        return bool(v)
 
     def _open_log(self):
         # Own log file in MO2's plugins folder (fresh each time MO2 starts), so
@@ -279,7 +311,7 @@ class FomodPatchAutoTick(mobase.IPluginInstallerSimple, mobase.IPluginDiagnose):
                                               "%H:%M:%S"))
             log.addHandler(fh)
             log.setLevel(logging.INFO)
-            log.info("FOMOD Patch Auto-Tick %s loaded", "4")
+            log.info("FOMOD Patch Auto-Tick %s loaded", "5")
         except Exception:
             pass
 
@@ -641,6 +673,9 @@ class FomodPatchAutoTick(mobase.IPluginInstallerSimple, mobase.IPluginDiagnose):
             if not isinstance(page, QGroupBox):
                 return
             step = _norm(page.title())
+            tick = self._on("auto_tick")
+            untick = self._on("auto_untick")
+            retick = self._on("retick_on_reinstall")
             for group in page.findChildren(QGroupBox):
                 gname = _norm(group.title())
                 buttons = [b for b in group.findChildren(QAbstractButton)
@@ -651,7 +686,7 @@ class FomodPatchAutoTick(mobase.IPluginInstallerSimple, mobase.IPluginDiagnose):
                     if key in self._applied or not b.isEnabled():
                         continue
                     # reinstall: what the mod had installed last time comes first
-                    if key in self._previous:
+                    if retick and key in self._previous:
                         self._applied.add(key)
                         if not b.isChecked():
                             b.click()
@@ -663,16 +698,16 @@ class FomodPatchAutoTick(mobase.IPluginInstallerSimple, mobase.IPluginDiagnose):
                         continue
                     ok, outside, missing = dec
                     if isinstance(b, QRadioButton):
-                        if ok:
+                        if ok and tick:
                             radios.append((key, b, outside))
                         continue
                     if isinstance(b, QCheckBox):
                         self._applied.add(key)
-                        if ok and not b.isChecked():
+                        if ok and tick and not b.isChecked():
                             b.click()
                             b.setToolTip("Auto-ticked: you have " + ", ".join(outside))
                             log.info("auto-ticked '%s' (have %s)", key[2], ", ".join(outside))
-                        elif not ok and b.isChecked():
+                        elif not ok and untick and b.isChecked():
                             b.click()
                             b.setToolTip("Auto-unticked: missing " + ", ".join(missing))
                             log.info("auto-unticked '%s' (missing %s)", key[2], ", ".join(missing))
@@ -695,6 +730,12 @@ class FomodPatchAutoTick(mobase.IPluginInstallerSimple, mobase.IPluginDiagnose):
 
     def _recheck(self):
         try:
+            if not self._on("patch_watcher"):
+                if self._problems:
+                    self._problems = []
+                    log.info("patch watcher turned off")
+                    self._invalidate()
+                return
             ml = self._organizer.modList()
             plist = self._organizer.pluginList()
             found = []

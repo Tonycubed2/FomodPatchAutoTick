@@ -1,5 +1,3 @@
-New: Patch Watcher. The plugin now remembers the patch options of every FOMOD you install. Each time you install, remove, enable or disable a mod or plugin, it checks them all again and lists patches that now fit your load order - and that you did not install - in MO2's Problems list (the warning icon in the toolbar).
-The Fix button reinstalls that mod from your downloads, with the options you installed last time and the new patch ticked for you, or ignores that patch so it is not listed again.
-New: when you reinstall a FOMOD mod (MO2's Reinstall Mod or the Fix button), the options it installed last time are ticked again.
-Patches you could already use at install time and did not choose are not reported (you skipped them on purpose), and pick-one groups with several fitting choices are left to you.
-Note: only FOMODs installed while version 4 or later is running are watched. Reinstall a mod once to add it.
+New: on/off switches for each part, in MO2: Settings > Plugins > FOMOD Patch Auto-Tick. Untick any of: auto-tick patches, auto-untick patches for missing mods, re-tick last options on reinstall, Patch Watcher. All are on by default.
+Turning the Patch Watcher off clears its entries from MO2's Notifications right away; turning it back on brings them back.
+Wording fix: MO2 2.5 calls the warning-icon window "Notifications", not "Problems".

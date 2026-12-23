@@ -594,7 +594,7 @@ class FomodPatchAutoTick(mobase.IPluginInstallerSimple, mobase.IPluginDiagnose):
                 "installed that you can use now.")
 
     def version(self):
-        return mobase.VersionInfo(7, 0, 0, mobase.ReleaseType.FINAL)
+        return mobase.VersionInfo(8, 0, 0, mobase.ReleaseType.FINAL)
 
     # On/off switches, shown in MO2: Settings > Plugins > FOMOD Patch Auto-Tick
     SETTINGS = (
@@ -639,7 +639,7 @@ class FomodPatchAutoTick(mobase.IPluginInstallerSimple, mobase.IPluginDiagnose):
                                               "%H:%M:%S"))
             log.addHandler(fh)
             log.setLevel(logging.INFO)
-            log.info("FOMOD Patch Auto-Tick %s loaded", "7")
+            log.info("FOMOD Patch Auto-Tick %s loaded", "8")
         except Exception:
             pass
 
@@ -846,14 +846,38 @@ class FomodPatchAutoTick(mobase.IPluginInstallerSimple, mobase.IPluginDiagnose):
                 have = {n.lower() for n in os.listdir(self._reinstall_dir)}
             except OSError:
                 have = set()
+            names = info["names"]
             uses = {}
-            for item in self._record["options"]:
-                for e in item["e"]:
-                    uses[e.lower()] = uses.get(e.lower(), 0) + 1
-            for item in self._record["options"]:
-                own_files = [e.lower() for e in item["e"] if uses[e.lower()] == 1]
-                if own_files and all(e in have for e in own_files):
-                    self._previous.add(tuple(item["k"]))
+            for key in options:
+                for e in set(n.lower() for n in names[key]):
+                    uses[e] = uses.get(e, 0) + 1
+
+            def status(key):
+                own_files = {n.lower() for n in names[key] if uses[n.lower()] == 1}
+                if not own_files:
+                    return "unknown"
+                if all(e in have for e in own_files):
+                    return "present"
+                if not any(e in have for e in own_files):
+                    return "absent"
+                return "unknown"
+
+            groups = {}
+            for key in options:
+                groups.setdefault((key[0], key[1]), []).append(key)
+            for gkey, keys in groups.items():
+                st = {k: status(k) for k in keys}
+                present = [k for k in keys if st[k] == "present"]
+                self._previous.update(present)
+                # pick-one group where the chosen option installs no plugin of
+                # its own (e.g. "No"): every other choice's own plugin is
+                # missing from the mod, so the one left was chosen
+                one_choice = (options[keys[0]]["gtype"] or "").lower() in ONE_CHOICE_GROUPS
+                if one_choice and not present:
+                    unknown = [k for k in keys if st[k] == "unknown"]
+                    absent = [k for k in keys if st[k] == "absent"]
+                    if len(unknown) == 1 and absent:
+                        self._previous.add(unknown[0])
             log.info("reinstall: %d options were installed last time", len(self._previous))
 
     # ---- ticking -------------------------------------------------------------
@@ -1197,7 +1221,7 @@ class FomodPatchScanTool(mobase.IPluginTool):
                 "also covers them.")
 
     def version(self):
-        return mobase.VersionInfo(7, 0, 0, mobase.ReleaseType.FINAL)
+        return mobase.VersionInfo(8, 0, 0, mobase.ReleaseType.FINAL)
 
     def settings(self):
         return []

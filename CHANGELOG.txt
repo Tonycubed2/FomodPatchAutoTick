@@ -1,4 +1,3 @@
-Fixed: the Fix button's reinstall could pick the wrong choice in a pick-one group. Example: Freak's Floral Fields, "Do you use High Quality Ivy?" - the FOMOD itself recommends "Yes" when High Quality Ivy is active, but the re-tick of last time's options selected "No" again, because "No" only installs the mod's main plugin, which is always there.
-Re-tick on reinstall now only counts plugin files that belong to one option. A file several options install (the main plugin) no longer counts as proof an option was chosen.
-In a pick-one group, a patch that fits your load order now always wins over last time's choice.
-Patches the FOMOD author's own rules recommend for your load order are now also ticked by the plugin, so they are not lost to last time's choices.
+Fixed: reinstalling a mod (MO2's Reinstall Mod or the Fix button) did not bring back a "No" choice. Example: Freak's Floral Fields, "Do you use Seasons?" - MO2's installer pre-selects the first choice, "Yes", so the Seasons of Skyrim version was picked even though you chose "No" last time and do not use Seasons.
+In a pick-one group, when every other choice's own plugin file is missing from the installed mod, the remaining choice (one that installs no plugin, like "No") is now selected again.
+A patch that fits your load order still wins over last time's choice.

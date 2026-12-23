@@ -1,3 +1,4 @@
-Fixed: reinstalling a mod (MO2's Reinstall Mod or the Fix button) did not bring back a "No" choice. Example: Freak's Floral Fields, "Do you use Seasons?" - MO2's installer pre-selects the first choice, "Yes", so the Seasons of Skyrim version was picked even though you chose "No" last time and do not use Seasons.
-In a pick-one group, when every other choice's own plugin file is missing from the installed mod, the remaining choice (one that installs no plugin, like "No") is now selected again.
-A patch that fits your load order still wins over last time's choice.
+Version 9
+- Yes/No questions about another mod ("Do you use Seasons?") are now answered by checking your active mods, plugins and SKSE DLLs by name, also on a fresh install. Seasons of Skyrim (an SKSE DLL with no plugin file) is found this way.
+- A mod you have now wins over last install's choice; when the mod is not found and there is no earlier choice, "No" is selected.
+- Feature questions ("Do you want dirt cliff grass?") are left alone.

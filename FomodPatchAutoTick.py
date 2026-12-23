@@ -405,7 +405,9 @@ def analyze_fomod(root, source, organizer):
     if shared:
         log.info("FOMOD: masters shared by most options (not used as evidence): %s",
                  ", ".join(sorted(shared)))
-    return {"options": options, "per_option": per_option, "shared": shared,
+    mod_el = _child(root, "modulename")
+    return {"module": _norm(mod_el.text if mod_el is not None else ""),
+            "options": options, "per_option": per_option, "shared": shared,
             "names": opt_names}
 
 
@@ -433,6 +435,132 @@ def make_record(info, plugin_list, mark_fitting):
         rec_opts.append(item)
     return {"v": 1, "options": rec_opts}
 
+
+
+# --------------------------------------------------------------------------
+# finding mods by name: for options whose files say nothing (no masters),
+# e.g. "Do you use Seasons?" for an SKSE mod that has no plugin file
+# --------------------------------------------------------------------------
+_DECOR = {"patch", "patches", "compatibility", "compat", "support", "supported",
+          "version", "esp", "esl", "esm", "plugin", "plugins", "addon", "add", "on",
+          "do", "you", "use", "using", "are", "have", "yes", "no", "fix", "fixes",
+          "integration", "optional", "official", "files", "file", "install"}
+_SMALL = {"the", "a", "an", "and", "of", "for", "with", "by", "in", "to", "mod", "mods",
+          "se", "ae", "sse", "le", "vr", "edition", "special", "anniversary", "skse"}
+_YES = {"yes", "y", "i do", "yes i do", "enable", "enabled", "install"}
+_NO = {"no", "n", "i dont", "i do not", "no i dont", "none", "disable", "disabled", "skip"}
+
+
+def _words(text):
+    text = (text or "").lower().replace("&", " and ").replace("'", "")
+    text = re.sub(r"\.(esp|esm|esl|dll)$", "", text.strip())
+    # split camel case (po3_SeasonsOfSkyrim) before lowering would be lost,
+    # so the caller passes original case to _camel first where needed
+    return [w for w in re.split(r"[^a-z0-9]+", text) if w]
+
+
+def _camel(text):
+    return re.sub(r"(?<=[a-z0-9])(?=[A-Z])", " ", text or "")
+
+
+def _content(words):
+    return [w for w in words if w not in _DECOR and w not in _SMALL]
+
+
+def _yes_no(name):
+    n = " ".join(_words(name))
+    if n in _YES:
+        return "yes"
+    if n in _NO:
+        return "no"
+    return None
+
+
+class InstalledIndex:
+    """Names of what is active now: mods (left pane), plugins, SKSE DLLs."""
+
+    def __init__(self, organizer, exclude_words, exclude_names):
+        self.items = []  # (label, content words)
+        ml = organizer.modList()
+        own = set(exclude_words)
+        for name in ml.allMods():
+            try:
+                if not (int(ml.state(name)) & int(mobase.ModState.ACTIVE)):
+                    continue
+            except Exception:
+                continue
+            self._add(name, name, own)
+        plist = organizer.pluginList()
+        try:
+            for name in plist.pluginNames():
+                if name.lower() in exclude_names:
+                    continue
+                if plist.state(name) == mobase.PluginState.ACTIVE:
+                    self._add(name, name, own)
+        except Exception:
+            pass
+        try:
+            for path in organizer.findFiles("SKSE/Plugins", "*.dll"):
+                base = os.path.basename(path)
+                self._add(base, _camel(os.path.splitext(base)[0]), own)
+        except Exception:
+            pass
+
+    def _add(self, label, text, own):
+        cw = _content(_words(text))
+        # skip the mod this FOMOD itself belongs to
+        if cw and own and all(w in own for w in cw):
+            return
+        if cw:
+            self.items.append((label, cw))
+
+    def find(self, phrase):
+        """Label of an active mod/plugin/DLL that this phrase names, or None."""
+        pw = _content(_words(phrase))
+        if not pw:
+            return None
+        for label, cw in self.items:
+            if len(pw) == 1:
+                if cw == pw:
+                    return label
+                continue
+            # every word of the phrase, in order, in the mod's name
+            it = iter(cw)
+            if all(any(w == c for c in it) for w in pw):
+                return label
+        return None
+
+
+def _option_phrases(key, names, module):
+    """Mod names an option is about: its patch files' names (without this
+    mod's own name) and, for yes/no questions, the page and question."""
+    mod_words = _content(_words(module))
+    out = []
+    for n in names:
+        w = _words(_camel(n))
+        # drop the FOMOD's own name from the front ("Freak's Floral Fields- Seasons...")
+        cw = _content(w)
+        if mod_words and cw[:len(mod_words)] == mod_words:
+            cw = cw[len(mod_words):]
+        if len(cw) >= 2:
+            out.append(" ".join(cw))
+    if _yes_no(key[2]):
+        for text in (key[0], key[1]):
+            cw = _content(_words(text))
+            if mod_words and cw[:len(mod_words)] == mod_words:
+                cw = cw[len(mod_words):]
+            if cw:
+                out.append(" ".join(cw))
+    else:
+        cw = _content(_words(key[2]))
+        if len(cw) >= 2:
+            out.append(" ".join(cw))
+    seen, res = set(), []
+    for p in out:
+        if p not in seen:
+            seen.add(p)
+            res.append(p)
+    return res
 
 # --------------------------------------------------------------------------
 # reading archives without the installer: 7-Zip, or Windows' own tar
@@ -594,7 +722,7 @@ class FomodPatchAutoTick(mobase.IPluginInstallerSimple, mobase.IPluginDiagnose):
                 "installed that you can use now.")
 
     def version(self):
-        return mobase.VersionInfo(8, 0, 0, mobase.ReleaseType.FINAL)
+        return mobase.VersionInfo(9, 0, 0, mobase.ReleaseType.FINAL)
 
     # On/off switches, shown in MO2: Settings > Plugins > FOMOD Patch Auto-Tick
     SETTINGS = (
@@ -639,7 +767,7 @@ class FomodPatchAutoTick(mobase.IPluginInstallerSimple, mobase.IPluginDiagnose):
                                               "%H:%M:%S"))
             log.addHandler(fh)
             log.setLevel(logging.INFO)
-            log.info("FOMOD Patch Auto-Tick %s loaded", "8")
+            log.info("FOMOD Patch Auto-Tick %s loaded", "9")
         except Exception:
             pass
 
@@ -715,6 +843,7 @@ class FomodPatchAutoTick(mobase.IPluginInstallerSimple, mobase.IPluginDiagnose):
         self._stack = None
         self._plus = False
         self._decisions = {}
+        self._by_name = {}
         self._previous = set()
         self._applied = set()
         self._record = None
@@ -837,6 +966,45 @@ class FomodPatchAutoTick(mobase.IPluginInstallerSimple, mobase.IPluginDiagnose):
                 need = [m for m in item["m"] if m.lower() not in shared] or list(item["m"])
                 self._decisions[key] = (True, need or ["the mod it is for"], [])
 
+        # Options nothing above decided, whose files name no mod they need
+        # (no masters): look for the mod by name among your active mods,
+        # plugins and SKSE DLLs. "Do you use Seasons?" -> Seasons of Skyrim.
+        self._by_name = {}
+        try:
+            own_names = {n.lower() for ns in info["names"].values() for n in ns}
+            index = InstalledIndex(self._organizer, _content(_words(info["module"])), own_names)
+            groups = {}
+            for key in options:
+                groups.setdefault((key[0], key[1]), []).append(key)
+            for keys in groups.values():
+                if any(k in self._decisions for k in keys):
+                    continue
+                one_choice = (options[keys[0]]["gtype"] or "").lower() in ONE_CHOICE_GROUPS
+                yn = {(_yes_no(k[2]) or ""): k for k in keys}
+                about_mod = re.search(r"\b(use|using|have|has|installed?|running)\b", keys[0][1].lower()) or \
+                    re.search(r"\b(compat\w*|patch\w*|support\w*|integration)\b", keys[0][0].lower())
+                if one_choice and len(keys) == 2 and "yes" in yn and "no" in yn:
+                    if not about_mod:
+                        continue  # a feature question ("Do you want dirt cliff grass?")
+                    phrases = _option_phrases(yn["yes"], info["names"][yn["yes"]], info["module"])
+                    hit = next(((p, index.find(p)) for p in phrases if index.find(p)), None)
+                    if hit:
+                        self._by_name[yn["yes"]] = (True, f"you have {hit[1]}")
+                    elif any(len(p.split()) >= 2 for p in phrases):
+                        strong = [p for p in phrases if len(p.split()) >= 2]
+                        self._by_name[yn["no"]] = (True, "not found in your mods: " + strong[0])
+                    continue
+                for k in keys:
+                    for p in _option_phrases(k, info["names"][k], info["module"]):
+                        label = index.find(p)
+                        if label:
+                            self._by_name[k] = (True, f"you have {label}")
+                            break
+            for k, (_ok, why) in sorted(self._by_name.items()):
+                log.info("  [by name] %s / %s / %s  (%s)", k[0], k[1], k[2], why)
+        except Exception:
+            log.exception("finding mods by name failed")
+
         # reinstall: tick again the options whose own plugin files that mod has
         # now. A plugin that several options install (the mod's main plugin)
         # says nothing about which of them was chosen, so only plugins that
@@ -903,6 +1071,7 @@ class FomodPatchAutoTick(mobase.IPluginInstallerSimple, mobase.IPluginDiagnose):
                         continue
                     self._applied.add(key)
                     buttons.append((key, b, self._decisions.get(key), key in self._previous))
+                named = {x[0]: self._by_name.get(x[0]) for x in buttons}
 
                 # pick-one group: a patch that fits now wins over what was
                 # chosen last time (that is what the Fix reinstall is for)
@@ -914,6 +1083,18 @@ class FomodPatchAutoTick(mobase.IPluginInstallerSimple, mobase.IPluginDiagnose):
                         b.click()
                         b.setToolTip("Auto-selected: you have " + ", ".join(dec[1]))
                         log.info("auto-selected '%s' (have %s)", key[2], ", ".join(dec[1]))
+                elif tick and not fitting and \
+                        len([x for x in radios if named.get(x[0])]) == 1 and \
+                        (not any(x[3] for x in radios) or
+                         "you have" in named[[x for x in radios if named.get(x[0])][0][0]][1]):
+                    # found by name: a mod you have now wins over last time's
+                    # choice; "not found" only decides when there is no
+                    # earlier choice to bring back
+                    key, b, _dec, _prev = [x for x in radios if named.get(x[0])][0]
+                    if not b.isChecked():
+                        b.click()
+                        b.setToolTip("Auto-selected: " + named[key][1])
+                        log.info("auto-selected '%s' (%s)", key[2], named[key][1])
                 elif retick:
                     prev = [x for x in radios if x[3]]
                     if len(prev) == 1 and not prev[0][1].isChecked():
@@ -936,6 +1117,10 @@ class FomodPatchAutoTick(mobase.IPluginInstallerSimple, mobase.IPluginDiagnose):
                             b.click()
                             b.setToolTip("Auto-unticked: missing " + ", ".join(dec[2]))
                             log.info("auto-unticked '%s' (missing %s)", key[2], ", ".join(dec[2]))
+                    elif named.get(key) and tick and not b.isChecked():
+                        b.click()
+                        b.setToolTip("Auto-ticked: " + named[key][1])
+                        log.info("auto-ticked '%s' (%s)", key[2], named[key][1])
                     elif prev and retick and not b.isChecked():
                         b.click()
                         b.setToolTip("Ticked again: installed last time")
@@ -1221,7 +1406,7 @@ class FomodPatchScanTool(mobase.IPluginTool):
                 "also covers them.")
 
     def version(self):
-        return mobase.VersionInfo(8, 0, 0, mobase.ReleaseType.FINAL)
+        return mobase.VersionInfo(9, 0, 0, mobase.ReleaseType.FINAL)
 
     def settings(self):
         return []

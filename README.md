@@ -20,7 +20,7 @@ Everything it does is written to `FomodPatchAutoTick.log` in MO2's plugins folde
 
 The plugin remembers the patch options of every FOMOD you install (saved in that mod's meta.ini). Each time you install, remove, enable or disable a mod or plugin, it checks them all again. Patches that now fit your load order, and that you did not install, are listed in MO2's Notifications (the yellow warning icon in the toolbar). The Fix button reinstalls the mod from your downloads with your old options and the new patch ticked, or ignores the patch.
 
-- Only FOMODs installed while version 4 or later runs are watched. Reinstall a mod once to add it.
+- Mods installed before version 4: run Tools > "FOMOD Patch Auto-Tick: Scan all mods for missed patches" (version 6). It reads each active mod's FOMOD from its archive in your downloads with 7-Zip.
 - Patches that already fitted at install time and were not chosen are not reported.
 - The Fix needs the mod's archive still in MO2's downloads.
 
@@ -32,6 +32,7 @@ In MO2: Settings > Plugins > FOMOD Patch Auto-Tick. Each part can be switched of
 - `auto_untick` - untick default-ticked patches that need a mod you do not have
 - `retick_on_reinstall` - tick again the options a mod installed last time when you reinstall it
 - `patch_watcher` - list patches you can use now in MO2's Notifications
+- `seven_zip_path` - path to 7z.exe for the scan, only if 7-Zip is not found by itself
 
 ## What it does not do
 

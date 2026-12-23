@@ -1,3 +1,3 @@
-New: on/off switches for each part, in MO2: Settings > Plugins > FOMOD Patch Auto-Tick. Untick any of: auto-tick patches, auto-untick patches for missing mods, re-tick last options on reinstall, Patch Watcher. All are on by default.
-Turning the Patch Watcher off clears its entries from MO2's Notifications right away; turning it back on brings them back.
-Wording fix: MO2 2.5 calls the warning-icon window "Notifications", not "Problems".
+New: Scan all mods for missed patches. In MO2's Tools menu (the puzzle-piece icon), choose "FOMOD Patch Auto-Tick: Scan all mods for missed patches". It reads the FOMOD of every active mod - also the ones installed before this plugin - from its archive in your downloads, so the Patch Watcher covers them too. Patches you can use now then appear in MO2's Notifications.
+The scan uses 7-Zip to read the archives (found by itself; if it is installed somewhere unusual, put the path to 7z.exe in the new seven_zip_path setting). Mods it already knows are skipped, so running it again is quick.
+For mods read by the scan, the plugin cannot know which patches you skipped on purpose when you installed them, so it lists every patch that fits. New "Ignore all patches of this mod" button in the Fix window for patch hubs you are happy with.

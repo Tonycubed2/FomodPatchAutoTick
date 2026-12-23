@@ -31,7 +31,10 @@ import json
 import logging
 import os
 import re
+import shutil
 import struct
+import subprocess
+import tempfile
 import xml.etree.ElementTree as ET
 
 import mobase
@@ -208,6 +211,328 @@ def _option_installed(opt, plugin_list):
 
 
 # --------------------------------------------------------------------------
+# where the FOMOD's files come from: the installer's archive tree, or (for the
+# scan of mods installed earlier) an archive in the downloads folder
+# --------------------------------------------------------------------------
+def _sources(files_el):
+    out = []
+    for f in files_el:
+        t = _tag(f)
+        if t in ("file", "folder"):
+            src = _attr(f, "source")
+            if src:
+                out.append((t, src.replace("/", "\\").strip("\\"), _attr(f, "destination")))
+    return out
+
+
+class TreeSource:
+    """Files of the archive being installed (MO2's IFileTree)."""
+
+    def __init__(self, data_root, manager):
+        self.root = data_root
+        self.manager = manager
+        self._entries = {}
+
+    def _walk(self, tree):
+        out, stack = [], [tree]
+        while stack:
+            t = stack.pop()
+            for e in t:
+                if e.isDir():
+                    stack.append(e)
+                else:
+                    out.append(e)
+        return out
+
+    def plugin_files(self, path):
+        """Plugin files a <file>/<folder> source covers: list of (id, name)."""
+        entry = self.root.find(path)
+        if entry is None:
+            return []
+        found = [entry] if entry.isFile() else self._walk(entry)
+        out = []
+        for e in found:
+            if e.isFile() and e.name().lower().endswith(PLUGIN_EXTS):
+                pid = e.path().lower()
+                self._entries[pid] = e
+                out.append((pid, e.name()))
+        return out
+
+    def own_plugins(self):
+        return {e.name().lower() for e in self._walk(self.root)
+                if e.isFile() and e.name().lower().endswith(PLUGIN_EXTS)}
+
+    def extract(self, ids):
+        ids = list(ids)
+        if not ids:
+            return {}
+        paths = self.manager.extractFiles([self._entries[i] for i in ids], True)
+        if len(paths) != len(ids):
+            return None
+        return dict(zip(ids, paths))
+
+
+class ArchiveSource:
+    """Files of an archive in the downloads folder, read with 7-Zip or tar."""
+
+    def __init__(self, tool, archive, files, prefix, workdir):
+        self.tool = tool              # Unpacker
+        self.archive = archive
+        self.files = files            # lower path -> real path (files only)
+        self.prefix = prefix          # folder the fomod folder sits in ("" = root)
+        self.workdir = workdir
+
+    def _full(self, path):
+        return (self.prefix + "\\" + path) if self.prefix else path
+
+    def plugin_files(self, path):
+        full = self._full(path).lower()
+        out = []
+        if full in self.files:
+            names = [full]
+        else:
+            names = [p for p in self.files if p.startswith(full + "\\")]
+        for p in names:
+            if p.endswith(PLUGIN_EXTS):
+                out.append((p, self.files[p].split("\\")[-1]))
+        return out
+
+    def own_plugins(self):
+        pre = (self.prefix.lower() + "\\") if self.prefix else ""
+        return {real.split("\\")[-1].lower() for p, real in self.files.items()
+                if p.startswith(pre) and p.endswith(PLUGIN_EXTS)}
+
+    def extract(self, ids):
+        ids = list(ids)
+        if not ids:
+            return {}
+        real = [self.files[i] for i in ids]
+        if not self.tool.extract(self.archive, real, self.workdir):
+            return None
+        out = {}
+        for i, r in zip(ids, real):
+            p = os.path.join(self.workdir, *r.split("\\"))
+            if not os.path.isfile(p):
+                return None
+            out[i] = p
+        return out
+
+
+def analyze_fomod(root, source, organizer):
+    """Read a ModuleConfig.xml: every option, the plugin files it installs and
+    the masters those need from outside the archive."""
+    options = {}
+    steps = _child(root, "installsteps")
+    for step in (_children(steps, "installstep") if steps is not None else []):
+        sname = _norm(_attr(step, "name"))
+        groups = _child(step, "optionalfilegroups")
+        for group in (_children(groups, "group") if groups is not None else []):
+            gname = _norm(_attr(group, "name"))
+            gtype = _norm(_attr(group, "type"))
+            plugins = _child(group, "plugins")
+            for plug in (_children(plugins, "plugin") if plugins is not None else []):
+                key = (sname, gname, _norm(_attr(plug, "name")))
+                opt = options.setdefault(key, {"files": [], "conditional": False,
+                                               "patterns": [], "gtype": gtype})
+                # The FOMOD author already decides this option from the load
+                # order (typeDescriptor > dependencyType with patterns)
+                td = _child(plug, "typedescriptor")
+                dt = _child(td, "dependencytype") if td is not None else None
+                if dt is not None:
+                    opt["conditional"] = True
+                    pats = _child(dt, "patterns")
+                    for pat in (_children(pats, "pattern") if pats is not None else []):
+                        deps = _child(pat, "dependencies")
+                        typ = _child(pat, "type")
+                        if deps is not None and typ is not None:
+                            opt["patterns"].append({"t": _attr(typ, "name"),
+                                                    "d": _ser_deps(deps)})
+                files = _child(plug, "files")
+                if files is not None:
+                    opt["files"].extend(_sources(files))
+
+    # Only the option's own files count: files that conditional installs add
+    # from flags depend on choices made on other pages too.
+    opt_ids, opt_names = {}, {}
+    for key, opt in options.items():
+        ids, names = [], []
+        for kind, path, dest in opt["files"]:
+            for pid, name in source.plugin_files(path):
+                ids.append(pid)
+                if kind == "file" and dest and dest.lower().endswith(PLUGIN_EXTS):
+                    names.append(os.path.basename(dest.replace("\\", "/")))
+                else:
+                    names.append(name)
+        opt_ids[key], opt_names[key] = ids, names
+
+    all_ids = sorted({i for ids in opt_ids.values() for i in ids})
+    paths = source.extract(all_ids)
+    if paths is None:
+        log.warning("could not extract the patch plugin files")
+        return None
+    masters_of = {i: _read_masters(p) for i, p in paths.items()}
+
+    own = source.own_plugins()
+    game = organizer.managedGame()
+    base = set()
+    for getter in ("primaryPlugins", "DLCPlugins", "CCPlugins"):
+        try:
+            base.update(n.lower() for n in getattr(game, getter)())
+        except Exception:
+            pass
+
+    per_option = {}
+    for key, ids in opt_ids.items():
+        out = {}
+        for i in ids:
+            for m in (masters_of.get(i) or []):
+                ml = m.lower()
+                if ml not in own and ml not in base:
+                    out[ml] = m
+        per_option[key] = out
+
+    # A patch collection's patches all master the mod they belong to (every
+    # Grand Solitude patch masters Grand Solitude's own plugin). That shared
+    # master says nothing about which mod a single patch is for, so it is not
+    # used as evidence: a master counts only if fewer than half of the options
+    # with plugin files need it.
+    with_plugins = [k for k, v in per_option.items() if v]
+    uses = {}
+    for k in with_plugins:
+        for ml in per_option[k]:
+            uses[ml] = uses.get(ml, 0) + 1
+    shared = {ml for ml, n in uses.items() if n >= 2 and n * 2 >= len(with_plugins)}
+    if shared:
+        log.info("FOMOD: masters shared by most options (not used as evidence): %s",
+                 ", ".join(sorted(shared)))
+    return {"options": options, "per_option": per_option, "shared": shared,
+            "names": opt_names}
+
+
+def make_record(info, plugin_list, mark_fitting):
+    """What the patch watcher remembers about one FOMOD."""
+    rec_opts = []
+    for key, opt in info["options"].items():
+        names = info["names"][key]
+        if not names:
+            continue
+        per = info["per_option"][key]
+        item = {
+            "k": list(key),
+            "g": opt["gtype"],
+            "e": sorted(set(names)),
+            "m": sorted(per.values()),
+            "ev": bool([ml for ml in per if ml not in info["shared"]]),
+            "c": opt["conditional"],
+            "p": opt["patterns"],
+        }
+        # at install time: a patch that already fitted and was not chosen was
+        # skipped on purpose. A scan of a mod installed earlier cannot know
+        # that, so it reports those too (the Fix button can ignore them).
+        item["ai"] = _option_applies(item, plugin_list) if mark_fitting else False
+        rec_opts.append(item)
+    return {"v": 1, "options": rec_opts}
+
+
+# --------------------------------------------------------------------------
+# reading archives without the installer: 7-Zip, or Windows' own tar
+# --------------------------------------------------------------------------
+class Unpacker:
+    def __init__(self, organizer, plugin_name):
+        self.seven = self._find_7zip(organizer, plugin_name)
+        self.tar = shutil.which("tar")
+
+    @staticmethod
+    def _find_7zip(organizer, plugin_name):
+        try:
+            custom = organizer.pluginSetting(plugin_name, "seven_zip_path")
+        except Exception:
+            custom = ""
+        cands = [str(custom or "").strip().strip('"')]
+        try:
+            import winreg
+            for hive in (winreg.HKEY_LOCAL_MACHINE, winreg.HKEY_CURRENT_USER):
+                try:
+                    with winreg.OpenKey(hive, r"SOFTWARE\7-Zip") as k:
+                        cands.append(os.path.join(winreg.QueryValueEx(k, "Path")[0], "7z.exe"))
+                except OSError:
+                    pass
+        except ImportError:
+            pass
+        for env in ("ProgramFiles", "ProgramW6432", "ProgramFiles(x86)"):
+            if os.environ.get(env):
+                cands.append(os.path.join(os.environ[env], "7-Zip", "7z.exe"))
+        cands.append(shutil.which("7z") or "")
+        for c in cands:
+            if c and os.path.isfile(c):
+                return c
+        return ""
+
+    def available(self):
+        return bool(self.seven or self.tar)
+
+    @staticmethod
+    def _run(args, timeout=600):
+        kw = {}
+        if os.name == "nt":
+            kw["creationflags"] = 0x08000000  # CREATE_NO_WINDOW
+        return subprocess.run(args, capture_output=True, timeout=timeout, **kw)
+
+    def list(self, archive):
+        """Files in the archive (paths with backslashes), or None."""
+        if self.seven:
+            try:
+                r = self._run([self.seven, "l", "-slt", "-ba", "-sccUTF-8", archive])
+            except Exception:
+                r = None
+            if r is not None and r.returncode == 0:
+                files, path, is_dir = [], None, False
+                for line in r.stdout.decode("utf-8", "replace").splitlines() + [""]:
+                    if line.startswith("Path = "):
+                        path, is_dir = line[7:], False
+                    elif line.startswith("Folder = "):
+                        is_dir = line[9:].strip() == "+"
+                    elif line.startswith("Attributes = ") and "D" in line[13:].split(" ")[0]:
+                        is_dir = True
+                    elif not line.strip() and path is not None:
+                        if not is_dir:
+                            files.append(path.replace("/", "\\"))
+                        path = None
+                return files
+        if self.tar:
+            try:
+                r = self._run([self.tar, "-tf", archive])
+            except Exception:
+                return None
+            if r.returncode == 0:
+                return [p.replace("/", "\\") for p in
+                        r.stdout.decode("utf-8", "replace").splitlines()
+                        if p and not p.endswith("/")]
+        return None
+
+    def extract(self, archive, members, outdir):
+        if self.seven:
+            listfile = os.path.join(outdir, "_list.txt")
+            with open(listfile, "w", encoding="utf-8") as f:
+                f.write("\n".join(m.replace("\\", os.sep) for m in members))
+            try:
+                r = self._run([self.seven, "x", "-y", "-spd", "-scsUTF-8", "-sccUTF-8",
+                               "-o" + outdir, archive, "@" + listfile])
+                if r.returncode == 0:
+                    return True
+            except Exception:
+                pass
+        if self.tar:
+            try:
+                r = self._run([self.tar, "-xf", archive, "-C", outdir]
+                              + [m.replace("\\", "/") for m in members])
+                return r.returncode == 0
+            except Exception:
+                return False
+        return False
+
+
+# --------------------------------------------------------------------------
 # the plugin
 # --------------------------------------------------------------------------
 class FomodPatchAutoTick(mobase.IPluginInstallerSimple, mobase.IPluginDiagnose):
@@ -269,7 +594,7 @@ class FomodPatchAutoTick(mobase.IPluginInstallerSimple, mobase.IPluginDiagnose):
                 "installed that you can use now.")
 
     def version(self):
-        return mobase.VersionInfo(5, 0, 0, mobase.ReleaseType.FINAL)
+        return mobase.VersionInfo(6, 0, 0, mobase.ReleaseType.FINAL)
 
     # On/off switches, shown in MO2: Settings > Plugins > FOMOD Patch Auto-Tick
     SETTINGS = (
@@ -281,6 +606,8 @@ class FomodPatchAutoTick(mobase.IPluginInstallerSimple, mobase.IPluginDiagnose):
                                 "installed last time", True),
         ("patch_watcher", "Patch Watcher: list patches in mods you already installed that "
                           "fit your load order now, in MO2's Notifications", True),
+        ("seven_zip_path", "Scan of mods installed earlier: full path to 7z.exe, only if "
+                           "7-Zip is not found by itself (leave empty)", ""),
     )
 
     def settings(self):
@@ -295,6 +622,7 @@ class FomodPatchAutoTick(mobase.IPluginInstallerSimple, mobase.IPluginDiagnose):
             return dict((k, d) for k, _t, d in self.SETTINGS)[key]
         if isinstance(v, str):
             return v.strip().lower() not in ("false", "0", "no", "")
+
         return bool(v)
 
     def _open_log(self):
@@ -311,7 +639,7 @@ class FomodPatchAutoTick(mobase.IPluginInstallerSimple, mobase.IPluginDiagnose):
                                               "%H:%M:%S"))
             log.addHandler(fh)
             log.setLevel(logging.INFO)
-            log.info("FOMOD Patch Auto-Tick %s loaded", "5")
+            log.info("FOMOD Patch Auto-Tick %s loaded", "6")
         except Exception:
             pass
 
@@ -464,125 +792,19 @@ class FomodPatchAutoTick(mobase.IPluginInstallerSimple, mobase.IPluginDiagnose):
             log.warning("could not extract ModuleConfig.xml")
             return
         root = _parse_xml(cfg_path)
-        data_root = self._fomod_dir.parent()
-
-        # options: (step, group, option) -> files, group type, author's rules
-        options = {}
-        steps = _child(root, "installsteps")
-        for step in (_children(steps, "installstep") if steps is not None else []):
-            sname = _norm(_attr(step, "name"))
-            groups = _child(step, "optionalfilegroups")
-            for group in (_children(groups, "group") if groups is not None else []):
-                gname = _norm(_attr(group, "name"))
-                gtype = _norm(_attr(group, "type"))
-                plugins = _child(group, "plugins")
-                for plug in (_children(plugins, "plugin") if plugins is not None else []):
-                    pname = _norm(_attr(plug, "name"))
-                    key = (sname, gname, pname)
-                    opt = options.setdefault(key, {"files": [], "conditional": False,
-                                                   "patterns": [], "gtype": gtype})
-                    # The FOMOD author already decides this option from the
-                    # load order (typeDescriptor > dependencyType with patterns):
-                    # leave it to the author's own check.
-                    td = _child(plug, "typedescriptor")
-                    dt = _child(td, "dependencytype") if td is not None else None
-                    if dt is not None:
-                        opt["conditional"] = True
-                        pats = _child(dt, "patterns")
-                        for pat in (_children(pats, "pattern") if pats is not None else []):
-                            deps = _child(pat, "dependencies")
-                            typ = _child(pat, "type")
-                            if deps is not None and typ is not None:
-                                opt["patterns"].append({"t": _attr(typ, "name"),
-                                                        "d": _ser_deps(deps)})
-                    files = _child(plug, "files")
-                    if files is not None:
-                        opt["files"].extend(self._sources(files))
-
-        # which archive plugin files belong to which option. Only the option's
-        # own files count: files that conditional installs add from flags
-        # depend on choices made on other pages too.
+        info = analyze_fomod(root, TreeSource(self._fomod_dir.parent(), manager),
+                             self._organizer)
+        if info is None:
+            return
+        options, per_option, shared = info["options"], info["per_option"], info["shared"]
         plugin_list = self._organizer.pluginList()
-        opt_plugins = {}
-        opt_names = {}
-        for key, opt in options.items():
-            entries = []
-            names = []
-            for src in opt["files"]:
-                found = self._plugin_entries(data_root, src)
-                entries.extend(found)
-                kind, _path, dest = src
-                for e in found:
-                    if kind == "file" and dest and dest.lower().endswith(PLUGIN_EXTS):
-                        names.append(os.path.basename(dest.replace("\\", "/")))
-                    else:
-                        names.append(e.name())
-            opt_plugins[key] = entries
-            opt_names[key] = names
-
-        # extract every plugin file once and read its masters
-        all_entries = {}
-        for entries in opt_plugins.values():
-            for e in entries:
-                all_entries[e.path().lower()] = e
-        masters_of = {}
-        if all_entries:
-            keys = list(all_entries.keys())
-            paths = manager.extractFiles([all_entries[k] for k in keys], True)
-            if len(paths) == len(keys):
-                for k, p in zip(keys, paths):
-                    masters_of[k] = _read_masters(p)
-            else:
-                log.warning("could not extract the patch plugin files")
-                return
-
-        # plugin names shipped in this archive (the mod's own files)
-        own = set()
-        for e in self._walk(data_root):
-            if e.isFile() and e.name().lower().endswith(PLUGIN_EXTS):
-                own.add(e.name().lower())
-
-        game = self._organizer.managedGame()
-        base = set()
-        for getter in ("primaryPlugins", "DLCPlugins", "CCPlugins"):
-            try:
-                base.update(n.lower() for n in getattr(game, getter)())
-            except Exception:
-                pass
-
-        def outside_masters(entries):
-            out = {}
-            for e in entries:
-                for m in (masters_of.get(e.path().lower()) or []):
-                    ml = m.lower()
-                    if ml not in own and ml not in base:
-                        out[ml] = m
-            return out
-
-        # A patch collection's patches all master the mod they belong to (for
-        # example every Grand Solitude patch masters Grand Solitude's own
-        # plugin). That shared master says nothing about which mod a single
-        # patch is for, so it is not used as evidence: a master counts only if
-        # fewer than half of the options with plugin files need it.
-        per_option = {k: outside_masters(v) for k, v in opt_plugins.items()}
-        with_plugins = [k for k, v in per_option.items() if v]
-        uses = {}
-        for k in with_plugins:
-            for ml in per_option[k]:
-                uses[ml] = uses.get(ml, 0) + 1
-        shared = {ml for ml, n in uses.items()
-                  if n >= 2 and n * 2 >= len(with_plugins)}
-        if shared:
-            log.info("FOMOD: masters shared by most options (not used as evidence): %s",
-                     ", ".join(sorted(shared)))
 
         skipped = 0
-        for key, entries in opt_plugins.items():
-            if options[key]["conditional"]:
+        for key, opt in options.items():
+            if opt["conditional"]:
                 skipped += 1
                 continue
-            outside = {ml: m for ml, m in per_option[key].items() if ml not in shared}
-            outside = set(outside.values())
+            outside = {m for ml, m in per_option[key].items() if ml not in shared}
             if not outside:
                 continue
             missing = [m for m in sorted(outside)
@@ -600,25 +822,9 @@ class FomodPatchAutoTick(mobase.IPluginInstallerSimple, mobase.IPluginDiagnose):
                 log.info("  [missing] %s / %s / %s  (missing %s)",
                          key[0], key[1], key[2], ", ".join(missing))
 
-        # what the patch watcher remembers for this mod
-        rec_opts = []
-        for key, opt in options.items():
-            if not opt_names[key]:
-                continue
-            item = {
-                "k": list(key),
-                "g": opt["gtype"],
-                "e": sorted(set(opt_names[key])),
-                "m": sorted(per_option[key].values()),
-                "ev": bool([ml for ml in per_option[key] if ml not in shared]),
-                "c": opt["conditional"],
-                "p": opt["patterns"],
-            }
-            # patches that were already right at install time and not chosen
-            # were skipped on purpose: the watcher does not report them
-            item["ai"] = _option_applies(item, plugin_list)
-            rec_opts.append(item)
-        self._record = {"v": 1, "options": rec_opts}
+        # what the patch watcher remembers for this mod; patches that were
+        # already right at install time and not chosen were skipped on purpose
+        self._record = make_record(info, plugin_list, mark_fitting=True)
 
         # reinstall: tick again the options whose plugin files that mod has now
         if self._reinstall_dir and os.path.isdir(self._reinstall_dir):
@@ -626,43 +832,10 @@ class FomodPatchAutoTick(mobase.IPluginInstallerSimple, mobase.IPluginDiagnose):
                 have = {n.lower() for n in os.listdir(self._reinstall_dir)}
             except OSError:
                 have = set()
-            for item in rec_opts:
+            for item in self._record["options"]:
                 if all(e.lower() in have for e in item["e"]):
                     self._previous.add(tuple(item["k"]))
             log.info("reinstall: %d options were installed last time", len(self._previous))
-
-    def _sources(self, files_el):
-        out = []
-        for f in files_el:
-            t = _tag(f)
-            if t in ("file", "folder"):
-                src = _attr(f, "source")
-                if src:
-                    out.append((t, src.replace("/", "\\").strip("\\"),
-                                _attr(f, "destination")))
-        return out
-
-    def _plugin_entries(self, data_root, src):
-        _kind, path, _dest = src
-        entry = data_root.find(path)
-        if entry is None:
-            return []
-        if entry.isFile():
-            return [entry] if entry.name().lower().endswith(PLUGIN_EXTS) else []
-        return [e for e in self._walk(entry)
-                if e.isFile() and e.name().lower().endswith(PLUGIN_EXTS)]
-
-    def _walk(self, tree):
-        out = []
-        stack = [tree]
-        while stack:
-            t = stack.pop()
-            for e in t:
-                if e.isDir():
-                    stack.append(e)
-                else:
-                    out.append(e)
-        return out
 
     # ---- ticking -------------------------------------------------------------
     def _apply(self):
@@ -814,18 +987,24 @@ class FomodPatchAutoTick(mobase.IPluginInstallerSimple, mobase.IPluginDiagnose):
         box.setText(f"{p['mod']} has a patch you can use now:\n\n{p['key'][2]}")
         reinstall = box.addButton(f"Reinstall {p['mod']}", QMessageBox.ButtonRole.AcceptRole)
         ignore = box.addButton("Ignore this patch", QMessageBox.ButtonRole.DestructiveRole)
+        ignore_all = box.addButton(f"Ignore all patches of {p['mod']}",
+                                   QMessageBox.ButtonRole.DestructiveRole)
         box.addButton(QMessageBox.StandardButton.Cancel)
         box.exec()
         clicked = box.clickedButton()
         mod = self._organizer.modList().getMod(p["mod"])
         if mod is None:
             return
-        if clicked == ignore:
+        if clicked in (ignore, ignore_all):
             try:
                 ignored = json.loads(mod.pluginSetting(self.name(), IGNORED_KEY, "[]") or "[]")
             except (ValueError, TypeError):
                 ignored = []
-            ignored.append("|".join(p["key"]))
+            if clicked == ignore_all:
+                ignored.extend("|".join(q["key"]) for q in self._problems
+                               if q["mod"] == p["mod"])
+            else:
+                ignored.append("|".join(p["key"]))
             mod.setPluginSetting(self.name(), IGNORED_KEY, json.dumps(sorted(set(ignored))))
             log.info("ignored '%s' in %s", p["key"][2], p["mod"])
             self._recheck()
@@ -840,6 +1019,117 @@ class FomodPatchAutoTick(mobase.IPluginInstallerSimple, mobase.IPluginDiagnose):
             self._pending_reinstall_dir = mod.absolutePath()
             mod_name = p["mod"]
             QTimer.singleShot(0, lambda: self._organizer.installMod(archive, mod_name))
+
+    # ---- scan of mods installed before the watcher existed ------------------
+    def scan_all(self, parent=None):
+        """Read the FOMOD of every active mod that the watcher does not know yet,
+        from that mod's archive in the downloads folder."""
+        from PyQt6.QtWidgets import QProgressDialog
+        unpacker = Unpacker(self._organizer, self.name())
+        if not unpacker.available():
+            QMessageBox.warning(parent, "FOMOD Patch Auto-Tick",
+                                "The scan needs 7-Zip to read the archives in your "
+                                "downloads, and it was not found.\n\nInstall 7-Zip "
+                                "(free, 7-zip.org), or put the path to 7z.exe in Settings > "
+                                "Plugins > FOMOD Patch Auto-Tick > seven_zip_path.")
+            return
+        ml = self._organizer.modList()
+        plist = self._organizer.pluginList()
+        todo = []
+        for name in ml.allMods():
+            if not (int(ml.state(name)) & int(mobase.ModState.ACTIVE)):
+                continue
+            mod = ml.getMod(name)
+            if mod is None or mod.isSeparator() or mod.isForeign() or mod.isOverwrite():
+                continue
+            todo.append((name, mod))
+
+        prog = QProgressDialog("Checking your mods' FOMODs...", "Stop", 0, len(todo), parent)
+        prog.setWindowTitle("FOMOD Patch Auto-Tick")
+        prog.setMinimumDuration(0)
+        counts = {"new": 0, "known": 0, "no_fomod": 0, "no_archive": 0, "unreadable": 0}
+        no_archive = []
+        for n, (name, mod) in enumerate(todo):
+            prog.setValue(n)
+            prog.setLabelText(f"Checking {name}  ({n + 1} of {len(todo)})")
+            QApplication.processEvents()
+            if prog.wasCanceled():
+                break
+            archive = self._find_archive(mod, "")
+            raw = mod.pluginSetting(self.name(), RECORD_KEY, "")
+            if raw:
+                try:
+                    old = json.loads(raw)
+                except ValueError:
+                    old = {}
+                # known already (installed with the watcher, or scanned from
+                # this same archive)
+                if old.get("options") or old.get("archive") == archive:
+                    counts["known"] += 1
+                    continue
+            if not archive:
+                if mod.installationFile():
+                    counts["no_archive"] += 1
+                    no_archive.append(name)
+                continue
+            try:
+                rec = self._scan_archive(unpacker, archive)
+            except Exception:
+                log.exception("scan of %s failed", archive)
+                rec = None
+            if rec is None:
+                counts["unreadable"] += 1
+                continue
+            rec["archive"] = archive
+            mod.setPluginSetting(self.name(), RECORD_KEY, json.dumps(rec))
+            if rec.get("options"):
+                counts["new"] += 1
+                log.info("scan: remembered %d patch options of '%s'", len(rec["options"]), name)
+            else:
+                counts["no_fomod"] += 1
+        prog.setValue(len(todo))
+        self._recheck()
+        found = len(self._problems)
+        msg = (f"Checked {len(todo)} active mods.\n\n"
+               f"FOMODs read now: {counts['new']}\n"
+               f"Already known: {counts['known']}\n"
+               f"No FOMOD with patches: {counts['no_fomod']}\n"
+               f"Archive no longer in downloads: {counts['no_archive']}\n"
+               f"Archive could not be read: {counts['unreadable']}\n\n"
+               f"Patches you can use now: {found}")
+        if found:
+            msg += "\n\nSee MO2's Notifications (the yellow warning icon) - each has a Fix button."
+        log.info("scan done: %s", msg.replace("\n", " | "))
+        if no_archive:
+            log.info("scan: archive missing for: %s", ", ".join(no_archive))
+        QMessageBox.information(parent, "FOMOD Patch Auto-Tick", msg)
+
+    def _scan_archive(self, unpacker, archive):
+        files = unpacker.list(archive)
+        if files is None:
+            return None
+        lower = {f.lower(): f for f in files}
+        cfg = [f for f in lower if f == "fomod\\moduleconfig.xml"
+               or f.endswith("\\fomod\\moduleconfig.xml")]
+        if not cfg:
+            return {"v": 1, "options": []}
+        cfg = min(cfg, key=len)
+        if cfg == "fomod\\moduleconfig.xml":
+            prefix = ""
+        else:
+            prefix = lower[cfg][:-len("\\fomod\\moduleconfig.xml")]
+        work = tempfile.mkdtemp(prefix="FomodPatchAutoTick_")
+        try:
+            if not unpacker.extract(archive, [lower[cfg]], work):
+                return None
+            root = _parse_xml(os.path.join(work, *lower[cfg].split("\\")))
+            info = analyze_fomod(root, ArchiveSource(unpacker, archive, lower, prefix, work),
+                                 self._organizer)
+            if info is None:
+                return None
+            return make_record(info, self._organizer.pluginList(), mark_fitting=False)
+        finally:
+            shutil.rmtree(work, ignore_errors=True)
 
     def _find_archive(self, mod, stored):
         if stored and os.path.isfile(stored):
@@ -857,5 +1147,53 @@ class FomodPatchAutoTick(mobase.IPluginInstallerSimple, mobase.IPluginDiagnose):
         return ""
 
 
-def createPlugin():
-    return FomodPatchAutoTick()
+class FomodPatchScanTool(mobase.IPluginTool):
+    """Tools menu entry: scan mods installed before the Patch Watcher existed."""
+
+    def __init__(self, main):
+        mobase.IPluginTool.__init__(self)
+        self._main = main
+        self._organizer = None
+
+    def init(self, organizer):
+        self._organizer = organizer
+        return True
+
+    def name(self):
+        return "FOMOD Patch Auto-Tick Scan"
+
+    def localizedName(self):
+        return "FOMOD Patch Auto-Tick Scan"
+
+    def author(self):
+        return "tonycubed2"
+
+    def description(self):
+        return ("Reads the FOMOD of every active mod installed before FOMOD Patch "
+                "Auto-Tick 4, from its archive in your downloads, so the Patch Watcher "
+                "also covers them.")
+
+    def version(self):
+        return mobase.VersionInfo(6, 0, 0, mobase.ReleaseType.FINAL)
+
+    def settings(self):
+        return []
+
+    def displayName(self):
+        return "FOMOD Patch Auto-Tick: Scan all mods for missed patches"
+
+    def tooltip(self):
+        return ("Check the FOMODs of all your active mods - also the ones installed "
+                "before this plugin - for patches you can use now")
+
+    def icon(self):
+        from PyQt6.QtGui import QIcon
+        return QIcon()
+
+    def display(self):
+        self._main.scan_all(self._parentWidget())
+
+
+def createPlugins():
+    main = FomodPatchAutoTick()
+    return [main, FomodPatchScanTool(main)]

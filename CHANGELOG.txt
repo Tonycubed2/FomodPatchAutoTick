@@ -1,3 +1,5 @@
-Fixed wrong ticks in patch collections (reported with Grand Solitude Patch Collection): every patch there masters the main Grand Solitude plugin, and version 2 took that shared master as proof you have the patched mod, so it ticked patches for mods you don't have. A master that most options share no longer counts.
-Options the FOMOD already checks against your load order (its own "Recommended when this plugin is active" rules) are now left entirely to the FOMOD, so the plugin no longer changes what the FOMOD ticks by itself.
-Only the files an option itself installs are checked now, not files other pages can add.
+New: Patch Watcher. The plugin now remembers the patch options of every FOMOD you install. Each time you install, remove, enable or disable a mod or plugin, it checks them all again and lists patches that now fit your load order - and that you did not install - in MO2's Problems list (the warning icon in the toolbar).
+The Fix button reinstalls that mod from your downloads, with the options you installed last time and the new patch ticked for you, or ignores that patch so it is not listed again.
+New: when you reinstall a FOMOD mod (MO2's Reinstall Mod or the Fix button), the options it installed last time are ticked again.
+Patches you could already use at install time and did not choose are not reported (you skipped them on purpose), and pick-one groups with several fitting choices are left to you.
+Note: only FOMODs installed while version 4 or later is running are watched. Reinstall a mod once to add it.

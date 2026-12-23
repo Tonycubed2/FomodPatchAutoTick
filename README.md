@@ -16,6 +16,14 @@ For each option on a FOMOD page, the plugin reads the plugin files (.esp / .esm 
 
 Everything it does is written to `FomodPatchAutoTick.log` in MO2's plugins folder.
 
+## Patch Watcher (from version 4)
+
+The plugin remembers the patch options of every FOMOD you install (saved in that mod's meta.ini). Each time you install, remove, enable or disable a mod or plugin, it checks them all again. Patches that now fit your load order, and that you did not install, are listed in MO2's Problems list (the warning icon in the toolbar). The Fix button reinstalls the mod from your downloads with your old options and the new patch ticked, or ignores the patch.
+
+- Only FOMODs installed while version 4 or later runs are watched. Reinstall a mod once to add it.
+- Patches that already fitted at install time and were not chosen are not reported.
+- The Fix needs the mod's archive still in MO2's downloads.
+
 ## What it does not do
 
 - Options the FOMOD already checks against your load order are left to the FOMOD's own rules.

@@ -1,13 +1,21 @@
 # FOMOD Patch Auto-Tick - Mod Organizer 2 plugin by tonycubed2
 #
-# When a FOMOD installer page shows patch options, this plugin reads the
-# plugin files (.esp/.esm/.esl) each option would install, looks at their
-# masters, and ticks the option when every master it needs from OTHER mods
-# is active in your load order. Options the FOMOD author already checks
-# against your load order are left to the FOMOD. A master that most options
-# share (the mod a patch collection belongs to) does not count as evidence.
-# A ticked-by-default patch whose own outside master is missing gets
-# unticked (installing it would cause a missing-master crash).
+# 1. While a FOMOD installer is open: reads the plugin files (.esp/.esm/.esl)
+#    each option would install, looks at their masters, and ticks the option
+#    when every master it needs from OTHER mods is active in your load order.
+#    Options the FOMOD author already checks against your load order are left
+#    to the FOMOD. A master that most options share (the mod a patch
+#    collection belongs to) does not count as evidence. A ticked-by-default
+#    patch whose own outside master is missing gets unticked (installing it
+#    would cause a missing-master crash). When a mod is reinstalled, the
+#    options it installed last time are ticked again.
+#
+# 2. Patch watcher (from version 4): remembers the patch options of every FOMOD
+#    installed while the plugin runs (stored in that mod's meta.ini). Every
+#    time a mod or plugin is installed, removed, enabled or disabled, it checks
+#    them all again and lists patches that now apply, and that you did not
+#    install, in MO2's Problems list (the warning icon in the toolbar). The fix
+#    button reinstalls that mod from your downloads, or ignores that patch.
 #
 # Options that install no plugin file (only meshes, scripts, ini, ...) are
 # left alone: there is no master list to check them against.
@@ -16,27 +24,32 @@
 # FOMOD Plus (which replaces it). It does not install anything itself: it
 # only watches the installer window.
 
+import json
 import logging
+import os
 import re
 import struct
 import xml.etree.ElementTree as ET
 
 import mobase
 from PyQt6 import sip
-from PyQt6.QtCore import QTimer
+from PyQt6.QtCore import QCoreApplication, QTimer
 from PyQt6.QtWidgets import (
     QAbstractButton,
     QApplication,
     QCheckBox,
     QGroupBox,
+    QMessageBox,
     QRadioButton,
     QStackedWidget,
 )
 
 log = logging.getLogger("FomodPatchAutoTick")
 
-
 PLUGIN_EXTS = (".esp", ".esm", ".esl")
+RECORD_KEY = "fomod_record"
+IGNORED_KEY = "ignored_patches"
+ONE_CHOICE_GROUPS = ("selectexactlyone", "selectatmostone")
 
 
 # --------------------------------------------------------------------------
@@ -125,14 +138,86 @@ def _parse_xml(path):
     raise ValueError("cannot parse ModuleConfig.xml")
 
 
+def _ser_deps(el):
+    """FOMOD <dependencies> element -> small JSON-able tree."""
+    items = []
+    for c in el:
+        t = _tag(c)
+        if t == "filedependency":
+            items.append({"f": _attr(c, "file"), "s": _attr(c, "state", "Active")})
+        elif t == "flagdependency":
+            items.append({"flag": _attr(c, "flag"), "v": _attr(c, "value")})
+        elif t == "dependencies":
+            items.append({"d": _ser_deps(c)})
+        else:
+            items.append({"x": 1})  # game / script extender version checks
+    return {"op": _attr(el, "operator", "And"), "c": items}
+
+
+def _eval_deps(d, plugin_list):
+    """Evaluate a stored dependency tree against the load order as it is now.
+
+    Flags depend on choices made inside the installer, which are not known
+    outside it, so a flag test counts as not met (never a reason to report)."""
+    results = []
+    for it in d.get("c", []):
+        if "f" in it:
+            st = plugin_list.state(it["f"])
+            want = (it.get("s") or "Active").lower()
+            if want == "active":
+                results.append(st == mobase.PluginState.ACTIVE)
+            elif want == "inactive":
+                results.append(st == mobase.PluginState.INACTIVE)
+            else:
+                results.append(st == mobase.PluginState.MISSING)
+        elif "flag" in it:
+            results.append(False)
+        elif "d" in it:
+            results.append(_eval_deps(it["d"], plugin_list))
+        else:
+            results.append(True)
+    if not results:
+        return True
+    return any(results) if (d.get("op") or "").lower() == "or" else all(results)
+
+
+def _option_applies(opt, plugin_list):
+    """Would this patch option be right for the load order as it is now?"""
+    if not opt.get("e"):
+        return False
+    # every master it needs from outside its own archive must be active,
+    # or installing it would crash the game
+    for m in opt.get("m", []):
+        if plugin_list.state(m) != mobase.PluginState.ACTIVE:
+            return False
+    if opt.get("c"):
+        # the FOMOD author's own rule: the first matching pattern decides
+        for p in opt.get("p", []):
+            if _eval_deps(p["d"], plugin_list):
+                return p["t"].lower() in ("recommended", "required")
+        return False
+    # no rule from the author: needs a master of its own (not the shared one)
+    return bool(opt.get("ev"))
+
+
+def _option_installed(opt, plugin_list):
+    return any(plugin_list.state(e) != mobase.PluginState.MISSING for e in opt.get("e", []))
+
+
 # --------------------------------------------------------------------------
 # the plugin
 # --------------------------------------------------------------------------
-class FomodPatchAutoTick(mobase.IPluginInstallerSimple):
+class FomodPatchAutoTick(mobase.IPluginInstallerSimple, mobase.IPluginDiagnose):
     def __init__(self):
-        super().__init__()
+        mobase.IPluginInstallerSimple.__init__(self)
+        mobase.IPluginDiagnose.__init__(self)
         self._organizer = None
         self._timer = None
+        self._recheck_timer = None
+        self._problems = []
+        self._archive = ""
+        self._reinstall_dir = ""
+        self._pending_reinstall_dir = ""
         self._reset()
 
     # ---- IPlugin ---------------------------------------------------------
@@ -142,6 +227,22 @@ class FomodPatchAutoTick(mobase.IPluginInstallerSimple):
         self._timer = QTimer()
         self._timer.setInterval(250)
         self._timer.timeout.connect(self._poll)
+
+        # patch watcher: check again after every change, a moment later so
+        # that several changes in a row are checked once
+        self._recheck_timer = QTimer()
+        self._recheck_timer.setSingleShot(True)
+        self._recheck_timer.setInterval(1500)
+        self._recheck_timer.timeout.connect(self._recheck)
+        organizer.onUserInterfaceInitialized(lambda _w: self._schedule_recheck())
+        organizer.onProfileChanged(lambda _a, _b: self._schedule_recheck())
+        ml = organizer.modList()
+        ml.onModInstalled(lambda _m: self._schedule_recheck())
+        ml.onModRemoved(lambda _n: self._schedule_recheck())
+        ml.onModStateChanged(lambda _s: self._schedule_recheck())
+        pl = organizer.pluginList()
+        pl.onRefreshed(self._schedule_recheck)
+        pl.onPluginStateChanged(lambda _s: self._schedule_recheck())
         return True
 
     def name(self):
@@ -155,10 +256,11 @@ class FomodPatchAutoTick(mobase.IPluginInstallerSimple):
 
     def description(self):
         return ("Ticks FOMOD patch options automatically when the mods they "
-                "patch are active in your load order.")
+                "patch are active, and lists patches in mods you already "
+                "installed that you can use now.")
 
     def version(self):
-        return mobase.VersionInfo(3, 0, 0, mobase.ReleaseType.FINAL)
+        return mobase.VersionInfo(4, 0, 0, mobase.ReleaseType.FINAL)
 
     def settings(self):
         return []
@@ -168,8 +270,6 @@ class FomodPatchAutoTick(mobase.IPluginInstallerSimple):
         # what the plugin did can be checked without digging for MO2's log.
         # (MO2 runs single-file plugins without __file__, so use MO2's folder.)
         try:
-            import os
-            from PyQt6.QtCore import QCoreApplication
             path = os.path.join(QCoreApplication.applicationDirPath(), "plugins",
                                 "FomodPatchAutoTick.log")
             for h in list(log.handlers):
@@ -179,7 +279,7 @@ class FomodPatchAutoTick(mobase.IPluginInstallerSimple):
                                               "%H:%M:%S"))
             log.addHandler(fh)
             log.setLevel(logging.INFO)
-            log.info("FOMOD Patch Auto-Tick loaded")
+            log.info("FOMOD Patch Auto-Tick %s loaded", "4")
         except Exception:
             pass
 
@@ -194,9 +294,31 @@ class FomodPatchAutoTick(mobase.IPluginInstallerSimple):
 
     def onInstallationStart(self, archive, reinstallation, current_mod):
         self._stop()
+        self._archive = str(archive or "")
+        # MO2's own "Reinstall mod", or our Fix button: tick again what that
+        # mod has installed now
+        self._reinstall_dir = self._pending_reinstall_dir
+        self._pending_reinstall_dir = ""
+        if reinstallation and current_mod is not None:
+            try:
+                self._reinstall_dir = current_mod.absolutePath()
+            except Exception:
+                pass
 
     def onInstallationEnd(self, result, new_mod):
+        try:
+            if (result == mobase.InstallResult.SUCCESS and new_mod is not None
+                    and self._record):
+                self._record["archive"] = self._archive
+                new_mod.setPluginSetting(self.name(), RECORD_KEY, json.dumps(self._record))
+                log.info("remembered %d patch options of '%s'",
+                         len(self._record["options"]), new_mod.name())
+        except Exception:
+            log.exception("could not remember the FOMOD of the new mod")
         self._stop()
+        self._archive = ""
+        self._reinstall_dir = ""
+        self._schedule_recheck()
 
     def isArchiveSupported(self, tree):
         try:
@@ -233,7 +355,9 @@ class FomodPatchAutoTick(mobase.IPluginInstallerSimple):
         self._stack = None
         self._plus = False
         self._decisions = {}
+        self._previous = set()
         self._applied = set()
+        self._record = None
 
     def _stop(self):
         if self._timer is not None:
@@ -253,9 +377,13 @@ class FomodPatchAutoTick(mobase.IPluginInstallerSimple):
     def _poll(self):
         try:
             if self._dialog is not None:
-                # the installer deletes its window when it closes
+                # the installer deletes its window when it closes; keep the
+                # record until onInstallationEnd saves it
                 if sip.isdeleted(self._dialog) or not self._dialog.isVisible():
-                    self._stop()
+                    if self._timer is not None:
+                        self._timer.stop()
+                    self._dialog = None
+                    self._stack = None
                 return
             for w in QApplication.topLevelWidgets():
                 if not w.isVisible():
@@ -296,6 +424,7 @@ class FomodPatchAutoTick(mobase.IPluginInstallerSimple):
     # ---- reading the FOMOD -------------------------------------------------
     def _build_decisions(self):
         self._decisions = {}
+        self._previous = set()
         manager = self._manager()
         cfg_entry = self._fomod_dir.find("ModuleConfig.xml", mobase.FileTreeEntry.FILE)
         cfg_path = manager.extractFile(cfg_entry, True)
@@ -305,7 +434,7 @@ class FomodPatchAutoTick(mobase.IPluginInstallerSimple):
         root = _parse_xml(cfg_path)
         data_root = self._fomod_dir.parent()
 
-        # options: (step, group, option) -> {"files": [...], "flags": {..}}
+        # options: (step, group, option) -> files, group type, author's rules
         options = {}
         steps = _child(root, "installsteps")
         for step in (_children(steps, "installstep") if steps is not None else []):
@@ -313,45 +442,51 @@ class FomodPatchAutoTick(mobase.IPluginInstallerSimple):
             groups = _child(step, "optionalfilegroups")
             for group in (_children(groups, "group") if groups is not None else []):
                 gname = _norm(_attr(group, "name"))
+                gtype = _norm(_attr(group, "type"))
                 plugins = _child(group, "plugins")
                 for plug in (_children(plugins, "plugin") if plugins is not None else []):
                     pname = _norm(_attr(plug, "name"))
                     key = (sname, gname, pname)
-                    opt = options.setdefault(key, {"files": [], "flags": {}, "conditional": False})
+                    opt = options.setdefault(key, {"files": [], "conditional": False,
+                                                   "patterns": [], "gtype": gtype})
                     # The FOMOD author already decides this option from the
                     # load order (typeDescriptor > dependencyType with patterns):
                     # leave it to the author's own check.
                     td = _child(plug, "typedescriptor")
-                    if td is not None and _child(td, "dependencytype") is not None:
+                    dt = _child(td, "dependencytype") if td is not None else None
+                    if dt is not None:
                         opt["conditional"] = True
+                        pats = _child(dt, "patterns")
+                        for pat in (_children(pats, "pattern") if pats is not None else []):
+                            deps = _child(pat, "dependencies")
+                            typ = _child(pat, "type")
+                            if deps is not None and typ is not None:
+                                opt["patterns"].append({"t": _attr(typ, "name"),
+                                                        "d": _ser_deps(deps)})
                     files = _child(plug, "files")
                     if files is not None:
                         opt["files"].extend(self._sources(files))
-                    flags = _child(plug, "conditionflags")
-                    for fl in (_children(flags, "flag") if flags is not None else []):
-                        opt["flags"][_norm(_attr(fl, "name"))] = _norm(fl.text)
 
-        patterns = []
-        cfi = _child(root, "conditionalfileinstalls")
-        pats = _child(cfi, "patterns") if cfi is not None else None
-        for pat in (_children(pats, "pattern") if pats is not None else []):
-            deps = _child(pat, "dependencies")
-            files = _child(pat, "files")
-            if deps is not None and files is not None:
-                patterns.append((deps, self._sources(files)))
-
-        # which archive plugin files belong to which option
+        # which archive plugin files belong to which option. Only the option's
+        # own files count: files that conditional installs add from flags
+        # depend on choices made on other pages too.
         plugin_list = self._organizer.pluginList()
         opt_plugins = {}
+        opt_names = {}
         for key, opt in options.items():
-            # Only the option's own files count. Files that conditional installs
-            # add from flags depend on choices made on other pages too, so they
-            # are no evidence about this one option.
-            srcs = list(opt["files"])
             entries = []
-            for src in srcs:
-                entries.extend(self._plugin_entries(data_root, src))
+            names = []
+            for src in opt["files"]:
+                found = self._plugin_entries(data_root, src)
+                entries.extend(found)
+                kind, _path, dest = src
+                for e in found:
+                    if kind == "file" and dest and dest.lower().endswith(PLUGIN_EXTS):
+                        names.append(os.path.basename(dest.replace("\\", "/")))
+                    else:
+                        names.append(e.name())
             opt_plugins[key] = entries
+            opt_names[key] = names
 
         # extract every plugin file once and read its masters
         all_entries = {}
@@ -433,6 +568,37 @@ class FomodPatchAutoTick(mobase.IPluginInstallerSimple):
                 log.info("  [missing] %s / %s / %s  (missing %s)",
                          key[0], key[1], key[2], ", ".join(missing))
 
+        # what the patch watcher remembers for this mod
+        rec_opts = []
+        for key, opt in options.items():
+            if not opt_names[key]:
+                continue
+            item = {
+                "k": list(key),
+                "g": opt["gtype"],
+                "e": sorted(set(opt_names[key])),
+                "m": sorted(per_option[key].values()),
+                "ev": bool([ml for ml in per_option[key] if ml not in shared]),
+                "c": opt["conditional"],
+                "p": opt["patterns"],
+            }
+            # patches that were already right at install time and not chosen
+            # were skipped on purpose: the watcher does not report them
+            item["ai"] = _option_applies(item, plugin_list)
+            rec_opts.append(item)
+        self._record = {"v": 1, "options": rec_opts}
+
+        # reinstall: tick again the options whose plugin files that mod has now
+        if self._reinstall_dir and os.path.isdir(self._reinstall_dir):
+            try:
+                have = {n.lower() for n in os.listdir(self._reinstall_dir)}
+            except OSError:
+                have = set()
+            for item in rec_opts:
+                if all(e.lower() in have for e in item["e"]):
+                    self._previous.add(tuple(item["k"]))
+            log.info("reinstall: %d options were installed last time", len(self._previous))
+
     def _sources(self, files_el):
         out = []
         for f in files_el:
@@ -440,11 +606,12 @@ class FomodPatchAutoTick(mobase.IPluginInstallerSimple):
             if t in ("file", "folder"):
                 src = _attr(f, "source")
                 if src:
-                    out.append((t, src.replace("/", "\\").strip("\\")))
+                    out.append((t, src.replace("/", "\\").strip("\\"),
+                                _attr(f, "destination")))
         return out
 
     def _plugin_entries(self, data_root, src):
-        kind, path = src
+        _kind, path, _dest = src
         entry = data_root.find(path)
         if entry is None:
             return []
@@ -465,43 +632,6 @@ class FomodPatchAutoTick(mobase.IPluginInstallerSimple):
                     out.append(e)
         return out
 
-    def _pattern_hits(self, deps, flags, plugin_list):
-        """True when this option's flags (plus your load order) trigger the pattern."""
-        touched = [False]
-
-        def ev(el):
-            op = _attr(el, "operator", "And").lower()
-            results = []
-            for c in el:
-                t = _tag(c)
-                if t == "flagdependency":
-                    name = _norm(_attr(c, "flag"))
-                    val = _norm(_attr(c, "value"))
-                    if name in flags:
-                        touched[0] = True
-                        results.append(flags[name] == val)
-                    else:
-                        results.append(True)  # set by another option, unknown
-                elif t == "filedependency":
-                    want = _attr(c, "state", "Active").lower()
-                    st = plugin_list.state(_attr(c, "file"))
-                    if want == "active":
-                        results.append(st == mobase.PluginState.ACTIVE)
-                    elif want == "inactive":
-                        results.append(st == mobase.PluginState.INACTIVE)
-                    else:
-                        results.append(st == mobase.PluginState.MISSING)
-                elif t == "dependencies":
-                    results.append(ev(c))
-                else:
-                    results.append(True)  # game / script extender version checks
-            if not results:
-                return True
-            return any(results) if op == "or" else all(results)
-
-        hit = ev(deps)
-        return hit and touched[0]
-
     # ---- ticking -------------------------------------------------------------
     def _apply(self):
         try:
@@ -518,8 +648,18 @@ class FomodPatchAutoTick(mobase.IPluginInstallerSimple):
                 radios = []
                 for b in buttons:
                     key = (step, gname, _norm(b.text()))
+                    if key in self._applied or not b.isEnabled():
+                        continue
+                    # reinstall: what the mod had installed last time comes first
+                    if key in self._previous:
+                        self._applied.add(key)
+                        if not b.isChecked():
+                            b.click()
+                            b.setToolTip("Ticked again: installed last time")
+                            log.info("ticked again '%s' (installed last time)", key[2])
+                        continue
                     dec = self._decisions.get(key)
-                    if dec is None or key in self._applied or not b.isEnabled():
+                    if dec is None:
                         continue
                     ok, outside, missing = dec
                     if isinstance(b, QRadioButton):
@@ -547,6 +687,133 @@ class FomodPatchAutoTick(mobase.IPluginInstallerSimple):
                     self._applied.add(key)
         except Exception:
             log.exception("apply failed")
+
+    # ---- patch watcher -------------------------------------------------------
+    def _schedule_recheck(self, *_args):
+        if self._recheck_timer is not None:
+            self._recheck_timer.start()
+
+    def _recheck(self):
+        try:
+            ml = self._organizer.modList()
+            plist = self._organizer.pluginList()
+            found = []
+            for mod_name in ml.allMods():
+                if not (int(ml.state(mod_name)) & int(mobase.ModState.ACTIVE)):
+                    continue
+                mod = ml.getMod(mod_name)
+                if mod is None:
+                    continue
+                raw = mod.pluginSetting(self.name(), RECORD_KEY, "")
+                if not raw:
+                    continue
+                try:
+                    rec = json.loads(raw)
+                    ignored = set(json.loads(mod.pluginSetting(self.name(), IGNORED_KEY, "[]")
+                                             or "[]"))
+                except (ValueError, TypeError):
+                    continue
+                groups = {}
+                for opt in rec.get("options", []):
+                    groups.setdefault((opt["k"][0], opt["k"][1]), []).append(opt)
+                for (step, group), opts in groups.items():
+                    one_choice = (opts[0].get("g") or "").lower() in ONE_CHOICE_GROUPS
+                    if one_choice and any(_option_installed(o, plist) for o in opts):
+                        continue
+                    new = [o for o in opts
+                           if not o.get("ai")
+                           and not _option_installed(o, plist)
+                           and _option_applies(o, plist)
+                           and "|".join(o["k"]) not in ignored]
+                    if one_choice and len(new) != 1:
+                        continue  # several alternatives: the player has to choose
+                    for o in new:
+                        found.append({"mod": mod_name, "key": o["k"],
+                                      "masters": o.get("m", []),
+                                      "archive": rec.get("archive", "")})
+            old = [(p["mod"], p["key"]) for p in self._problems]
+            self._problems = found
+            if [(p["mod"], p["key"]) for p in found] != old:
+                log.info("patch watcher: %d patches you can use now", len(found))
+                for p in found:
+                    log.info("  %s: %s", p["mod"], p["key"][2])
+                self._invalidate()
+        except Exception:
+            log.exception("patch watcher failed")
+
+    # ---- IPluginDiagnose -------------------------------------------------------
+    def activeProblems(self):
+        return list(range(len(self._problems)))
+
+    def shortDescription(self, key):
+        p = self._problems[key]
+        return f"Patch you can use now in {p['mod']}: {p['key'][2]}"
+
+    def fullDescription(self, key):
+        p = self._problems[key]
+        need = ", ".join(p["masters"]) or "the mod it patches"
+        return (f"<b>{p['mod']}</b> has a patch you did not install, and it now fits "
+                f"your load order:<br><br>"
+                f"<b>{p['key'][2]}</b> (page \"{p['key'][0]}\", group \"{p['key'][1]}\")<br>"
+                f"It needs {need} - all active now.<br><br>"
+                f"Click <b>Fix</b> to reinstall {p['mod']}: the options you installed "
+                f"last time and this patch are ticked for you; choose <b>Replace</b> "
+                f"when MO2 asks. Or ignore this patch so it is not listed again.")
+
+    def hasGuidedFix(self, key):
+        return True
+
+    def startGuidedFix(self, key):
+        try:
+            p = self._problems[key]
+        except IndexError:
+            return
+        box = QMessageBox(QApplication.activeWindow())
+        box.setWindowTitle("FOMOD Patch Auto-Tick")
+        box.setText(f"{p['mod']} has a patch you can use now:\n\n{p['key'][2]}")
+        reinstall = box.addButton(f"Reinstall {p['mod']}", QMessageBox.ButtonRole.AcceptRole)
+        ignore = box.addButton("Ignore this patch", QMessageBox.ButtonRole.DestructiveRole)
+        box.addButton(QMessageBox.StandardButton.Cancel)
+        box.exec()
+        clicked = box.clickedButton()
+        mod = self._organizer.modList().getMod(p["mod"])
+        if mod is None:
+            return
+        if clicked == ignore:
+            try:
+                ignored = json.loads(mod.pluginSetting(self.name(), IGNORED_KEY, "[]") or "[]")
+            except (ValueError, TypeError):
+                ignored = []
+            ignored.append("|".join(p["key"]))
+            mod.setPluginSetting(self.name(), IGNORED_KEY, json.dumps(sorted(set(ignored))))
+            log.info("ignored '%s' in %s", p["key"][2], p["mod"])
+            self._recheck()
+        elif clicked == reinstall:
+            archive = self._find_archive(mod, p["archive"])
+            if not archive:
+                QMessageBox.warning(QApplication.activeWindow(), "FOMOD Patch Auto-Tick",
+                                    f"The archive {p['mod']} was installed from is no longer "
+                                    f"in your downloads.\n\nDownload {p['mod']} again, then "
+                                    f"install it over the old one and tick:\n{p['key'][2]}")
+                return
+            self._pending_reinstall_dir = mod.absolutePath()
+            mod_name = p["mod"]
+            QTimer.singleShot(0, lambda: self._organizer.installMod(archive, mod_name))
+
+    def _find_archive(self, mod, stored):
+        if stored and os.path.isfile(stored):
+            return stored
+        try:
+            name = mod.installationFile()
+        except Exception:
+            name = ""
+        if name:
+            if os.path.isfile(name):
+                return name
+            path = os.path.join(self._organizer.downloadsPath(), name)
+            if os.path.isfile(path):
+                return path
+        return ""
 
 
 def createPlugin():

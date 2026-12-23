@@ -722,7 +722,7 @@ class FomodPatchAutoTick(mobase.IPluginInstallerSimple, mobase.IPluginDiagnose):
                 "installed that you can use now.")
 
     def version(self):
-        return mobase.VersionInfo(9, 0, 0, mobase.ReleaseType.FINAL)
+        return mobase.VersionInfo(10, 0, 0, mobase.ReleaseType.FINAL)
 
     # On/off switches, shown in MO2: Settings > Plugins > FOMOD Patch Auto-Tick
     SETTINGS = (
@@ -767,7 +767,7 @@ class FomodPatchAutoTick(mobase.IPluginInstallerSimple, mobase.IPluginDiagnose):
                                               "%H:%M:%S"))
             log.addHandler(fh)
             log.setLevel(logging.INFO)
-            log.info("FOMOD Patch Auto-Tick %s loaded", "9")
+            log.info("FOMOD Patch Auto-Tick %s loaded", "10")
         except Exception:
             pass
 
@@ -1159,16 +1159,26 @@ class FomodPatchAutoTick(mobase.IPluginInstallerSimple, mobase.IPluginDiagnose):
                                              or "[]"))
                 except (ValueError, TypeError):
                     continue
+                # files in the mod folder count as installed even before MO2
+                # has refreshed its plugin list (right after a reinstall)
+                try:
+                    in_folder = {f.lower() for f in os.listdir(mod.absolutePath())}
+                except OSError:
+                    in_folder = set()
+
+                def installed(o):
+                    return _option_installed(o, plist) or \
+                        any(e.lower() in in_folder for e in o.get("e", []))
                 groups = {}
                 for opt in rec.get("options", []):
                     groups.setdefault((opt["k"][0], opt["k"][1]), []).append(opt)
                 for (step, group), opts in groups.items():
                     one_choice = (opts[0].get("g") or "").lower() in ONE_CHOICE_GROUPS
-                    if one_choice and any(_option_installed(o, plist) for o in opts):
+                    if one_choice and any(installed(o) for o in opts):
                         continue
                     new = [o for o in opts
                            if not o.get("ai")
-                           and not _option_installed(o, plist)
+                           and not installed(o)
                            and _option_applies(o, plist)
                            and "|".join(o["k"]) not in ignored]
                     if one_choice and len(new) != 1:
@@ -1250,7 +1260,13 @@ class FomodPatchAutoTick(mobase.IPluginInstallerSimple, mobase.IPluginDiagnose):
                 return
             self._pending_reinstall_dir = mod.absolutePath()
             mod_name = p["mod"]
-            QTimer.singleShot(0, lambda: self._organizer.installMod(archive, mod_name))
+            # run the reinstall now, not later: MO2 refreshes the Notifications
+            # list the moment this returns, so the list must already be up to date
+            try:
+                self._organizer.installMod(archive, mod_name)
+            except Exception:
+                log.exception("reinstall failed")
+            self._recheck()
 
     # ---- scan of mods installed before the watcher existed ------------------
     def scan_all(self, parent=None):
@@ -1406,7 +1422,7 @@ class FomodPatchScanTool(mobase.IPluginTool):
                 "also covers them.")
 
     def version(self):
-        return mobase.VersionInfo(9, 0, 0, mobase.ReleaseType.FINAL)
+        return mobase.VersionInfo(10, 0, 0, mobase.ReleaseType.FINAL)
 
     def settings(self):
         return []

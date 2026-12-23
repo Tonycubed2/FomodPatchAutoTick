@@ -1,4 +1,3 @@
-Version 9
-- Yes/No questions about another mod ("Do you use Seasons?") are now answered by checking your active mods, plugins and SKSE DLLs by name, also on a fresh install. Seasons of Skyrim (an SKSE DLL with no plugin file) is found this way.
-- A mod you have now wins over last install's choice; when the mod is not found and there is no earlier choice, "No" is selected.
-- Feature questions ("Do you want dirt cliff grass?") are left alone.
+Version 10
+- After a Fix reinstall, the patch now leaves the Notifications list right away. Before, it stayed listed until you closed and reopened Notifications.
+- The patch watcher also counts a patch as installed when its file is in the mod's folder, even before MO2 has refreshed its plugin list.
